@@ -1,6 +1,6 @@
 {
   "name": "face-recognition-for-aem-assets",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Facial Recognition, Avatar Cropping, and Face Group Management Extension for Adobe Experience Manager Assets View powered by AWS Rekognition",
   "author": "Patrick Nam",
   "license": "Apache-2.0",

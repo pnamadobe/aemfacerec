@@ -2,7 +2,7 @@
   "name": "aem-face-recognition",
   "id": "aem-face-recognition",
   "description": "AEM Assets View UI Extension for Facial Recognition, Avatar Cropping, and Face Group Management with AWS Rekognition",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "detailsSidePanels": [
     {
       "id": "face-recognition-panel",
