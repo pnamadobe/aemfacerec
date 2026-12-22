@@ -174,7 +174,8 @@ To have AEM automatically invoke the extension whenever an image finishes upload
 1. Open AEM Assets View using the **Extension Manager Preview URL** (or directly after publishing the extension to your org).
 2. Click **`Face Groups`** in the top header bar of AEM Assets View.
 3. Open the **`BYOK AWS Rekognition & Metadata Settings`** tab:
-   - Enter your **AWS Region** (e.g., `us-east-1`), **AWS Access Key ID**, and **AWS Secret Access Key**.
+   - Enter your **AWS Region** (e.g., `us-east-1`), **AWS Access Key ID**, and **AWS Secret Access Key** (or configure a **Cross-Account IAM Role**).
+   - Check the **Third-Party Processing, Biometric Data & Demo-Use Notice** confirmation checkbox (required to enable AWS connection testing, saving credentials, and face scanning).
    - Click **`Test AWS Connection & Verify Collection`**.
    - This both encrypts/saves your AWS credentials in App Builder storage and creates the `aem-assets-faces` Rekognition Collection in your AWS account.
    - Adjust the **Include unnamed placeholder labels (e.g. "Person #3") in `xdm:faceNames`** switch if you want to show or hide placeholder names on assets before a group is named, select your **AEM Processing Profile Name** from the dropdown, and optionally enable **Restrict group management to Administrators & Curator Groups** (adding any custom AEM Curator Groups such as `face-curators`), then click **`Save Settings & Sync Asset Metadata`**.

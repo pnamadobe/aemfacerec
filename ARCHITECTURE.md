@@ -324,7 +324,7 @@ Add two methods to `createAemClient`:
      - **If AEM returns `301 | 302 | 303 | 307 | 308`**: Reads `res.headers.get('location')`, verifies the redirect host is `${baseUrl}` (`/aem-blob-ns-...`) or `*.blob.core.windows.net` / `*.adobeaemcloud.com`, and returns `{ streamUrl: location, renditionName, expiresInSec: 43200, supportsRange: true }` **verbatim** (without mutating `rscd` or percent-encoding).
      - **If Fastly swallows the redirect (`200` / `206`)**: Queries AEM's `/api/assets/<relPath>/renditions/<renditionName>.json` or `/adobe/assets/<urn>/renditions` to extract the presigned blob `href` if exposed, or returns the authenticated rendition URL.
 2. **`fetchVideoPosterOrFrames(assetPath, settings)`**:
-   - Used when `ingestAsset` is invoked headlessly on a `video/*` asset (e.g., via Adobe I/O Events webhook when no browser `frames[]` array was provided).
+   - Used when `ingestAsset` is invoked headlessly on a `video/*` asset (e.g., via the non-web Adobe I/O Events Runtime Action `ingest-event` when no browser `frames[]` array was provided).
    - If a local/container `ffmpeg` binary is available (`process.env.FFMPEG_PATH` or `/tmp/ffmpeg`), executes the two-pass HTTP `Range` pipeline against the presigned `mobile.mp4` URL (see Section 4.B below).
    - Otherwise, falls back gracefully to `fetchAssetRenditionBuffer(assetPath)` (`cq5dam.web.1280.1280.jpeg`) as a single frame at `timestampSec: 0, shotStartSec: 0, extractionMode: 'poster-fallback'`, and marks `assetRecord.posterOnly = true` so the Side Panel UI can offer a 1-click **"Full Scene Scan"** button when a user opens the video.
 
