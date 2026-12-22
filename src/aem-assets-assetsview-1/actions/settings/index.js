@@ -74,7 +74,8 @@ async function main(params = {}) {
               processingProfileName: settings.processingProfileName,
               requireProcessingProfile: settings.requireProcessingProfile,
               restrictCuratorActionsToAdmins: settings.restrictCuratorActionsToAdmins,
-              curatorGroups: settings.curatorGroups
+              curatorGroups: settings.curatorGroups,
+              awsGovernanceAcknowledged: Boolean(settings.awsGovernanceAcknowledged)
             }
           }
         };
@@ -103,6 +104,22 @@ async function main(params = {}) {
       const previousSettings = await storage.getSettings({ includeDecryptedSecret: false });
       if (!params.settings || typeof params.settings !== 'object') {
         throw new PublicError('A settings object is required.');
+      }
+      const isConfiguringAws = Boolean(
+        params.settings.awsAccessKeyId ||
+          (params.settings.awsSecretAccessKey &&
+            !String(params.settings.awsSecretAccessKey).startsWith('••••')) ||
+          params.settings.awsRoleArn
+      );
+      const effectiveAcknowledged =
+        typeof params.settings.awsGovernanceAcknowledged === 'boolean'
+          ? params.settings.awsGovernanceAcknowledged
+          : Boolean(previousSettings.awsGovernanceAcknowledged);
+      if (isConfiguringAws && !effectiveAcknowledged) {
+        throw new PublicError(
+          'You must confirm the Third-Party Processing, Biometric Data & Demo-Use Notice before saving AWS Rekognition credentials.',
+          400
+        );
       }
       const updatedSettings = await storage.saveSettings(params.settings);
 
@@ -141,13 +158,25 @@ async function main(params = {}) {
     }
 
     if (operation === 'testConnection') {
-      // Save any provided credentials first so "Test Connection" also persists the keys
+      const storedBefore = await storage.getSettings({ includeDecryptedSecret: false });
       const inputSettings = params.settings || {};
+      const acknowledged =
+        typeof inputSettings.awsGovernanceAcknowledged === 'boolean'
+          ? inputSettings.awsGovernanceAcknowledged
+          : Boolean(storedBefore.awsGovernanceAcknowledged);
+      if (!acknowledged) {
+        throw new PublicError(
+          'Please confirm the Third-Party Processing, Biometric Data & Demo-Use Notice before connecting to AWS Rekognition.',
+          400
+        );
+      }
+      // Save any provided credentials first so "Test Connection" also persists the keys
       if (
         inputSettings.awsAccessKeyId ||
         inputSettings.awsSecretAccessKey ||
         inputSettings.awsRoleArn ||
-        inputSettings.awsAuthMode
+        inputSettings.awsAuthMode ||
+        typeof inputSettings.awsGovernanceAcknowledged === 'boolean'
       ) {
         await storage.saveSettings(inputSettings);
       }

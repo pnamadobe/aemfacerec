@@ -30,11 +30,10 @@ runtimeManifest:
             timeout: 120000
             memorySize: 512
           annotations:
-            # Must be false at the Runtime gateway so Adobe I/O Events GET ?challenge= verification
-            # probes and webhook POST deliveries (which do not carry x-gw-ims-org-id) are not
-            # rejected with 401 by adobeio/shared-validators-v1/app-registry before reaching main().
-            # User IMS Bearer token auth is enforced inside buildActionContext() for all UI requests.
-            require-adobe-auth: false
+            # Enforced at the Runtime gateway so only authenticated Adobe IMS users can invoke
+            # the web action. Background Adobe I/O Events MUST target the non-web `ingest-event`
+            # action (`web: 'no'`) below — never a public unauthenticated webhook.
+            require-adobe-auth: true
             provide-api-key: true
             final: true
         ingest-event:

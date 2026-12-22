@@ -117,7 +117,7 @@ Module._load = function (request, parent, isMain) {
 const React = require('react');
 const { render, screen, fireEvent, waitFor, within, cleanup } = require('@testing-library/react');
 const { Provider, defaultTheme } = require('@adobe/react-spectrum');
-const { MemoryRouter } = require('react-router-dom');
+const { MemoryRouter } = require('../web-src/src/utils/hash-router');
 
 // ---------------------------------------------------------------------------
 // Backend: real actions + real storage in a temp working directory
@@ -184,7 +184,11 @@ async function seedDatabase() {
     scannedAt: now
   };
   await storage.saveDatabase(db);
-  await storage.saveSettings({ awsAccessKeyId: 'AKIATEST', awsSecretAccessKey: 'test-secret' });
+  await storage.saveSettings({
+    awsAccessKeyId: 'AKIATEST',
+    awsSecretAccessKey: 'test-secret',
+    awsGovernanceAcknowledged: true
+  });
   return storage;
 }
 
@@ -409,7 +413,14 @@ test('UI: renaming a group updates the list and keeps the selection', async () =
   fireEvent.click(screen.getByText('Save Name'));
 
   await screen.findByText(/Saved name "Renamed Person"/);
-  await waitFor(() => assert.ok(groupCardTitles().includes('Renamed Person')));
+  await waitFor(() => assert.equal(groupCardTitles()[0], 'Renamed Person'));
+  assert.deepEqual(groupCardTitles().slice(0, 5), [
+    'Renamed Person',
+    'Alice Example',
+    'Bob Example',
+    'Person #1',
+    'Person #5'
+  ]);
   screen.getByText('Manage Group: Renamed Person');
 });
 

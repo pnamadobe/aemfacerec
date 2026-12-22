@@ -3,7 +3,6 @@
  * Never mutates process.env (warm containers are shared between invocations).
  */
 
-const crypto = require('crypto');
 const {
   PublicError,
   resolveAemHost,
@@ -17,7 +16,7 @@ const {
 const BASE_CORS_HEADERS = {
   'Content-Type': 'application/json',
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-gw-ims-org-id, x-facerec-skill-key',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-gw-ims-org-id',
   'X-Content-Type-Options': 'nosniff',
   'Cache-Control': 'no-store'
 };
@@ -27,37 +26,9 @@ function corsHeaders(methods) {
 }
 
 /**
- * Derives a deterministic 32-char HMAC skill key from the deployment's `ENCRYPTION_SECRET`
- * so the Adobe Coworker cloud sandbox skill can authenticate via `skillKey` / `x-facerec-skill-key`
- * without requiring local `.env` files or exposing unauthenticated endpoints.
- */
-function deriveSkillKey(encryptionSecret) {
-  if (!encryptionSecret || String(encryptionSecret).length < 16) return '';
-  return crypto
-    .createHmac('sha256', String(encryptionSecret))
-    .update('facerec-coworker-skill-v1')
-    .digest('hex')
-    .slice(0, 32);
-}
-
-function isValidSkillKey(params = {}, encryptionSecret = '') {
-  const expected = deriveSkillKey(encryptionSecret);
-  if (!expected) return false;
-  const headers = params.__ow_headers || {};
-  const candidate = String(
-    params.skillKey || headers['x-facerec-skill-key'] || headers['X-Facerec-Skill-Key'] || ''
-  ).trim();
-  if (candidate.length !== expected.length) return false;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(candidate, 'utf8'), Buffer.from(expected, 'utf8'));
-  } catch (e) {
-    return false;
-  }
-}
-
-/**
- * True when the payload is an Adobe I/O Events webhook delivery (`aem.assets.asset.*`
- * CloudEvents / ActivityStreams envelope).
+ * True when the payload is an Adobe I/O Events delivery (`aem.assets.asset.*`
+ * CloudEvents / ActivityStreams envelope). Only honored on non-web Runtime Action
+ * invocations (`ingest-event`, `web: 'no'`), never on public web requests.
  */
 function isAdobeIoEventPayload(params = {}) {
   const evt = params.event || params.data || params;
@@ -72,33 +43,31 @@ function isAdobeIoEventPayload(params = {}) {
 
 /**
  * @returns {{ aemHost: string, token: string, serviceCredentials: object|null,
- *             encryptionSecret: string, isWeb: boolean, isIoEvent: boolean, isSkillAuth: boolean, maintenanceOpsEnabled: boolean }}
+ *             encryptionSecret: string, isWeb: boolean, isIoEvent: boolean, maintenanceOpsEnabled: boolean }}
  */
 function buildActionContext(params = {}) {
   const isWeb = isWebInvocation(params);
-  const isIoEvent = isAdobeIoEventPayload(params);
+  // I/O Event payloads are ONLY trusted when delivered via the non-web `ingest-event` Runtime action.
+  const isIoEvent = !isWeb && isAdobeIoEventPayload(params);
   const token = isWeb ? extractBearerToken(params) : '';
   const encryptionSecret = params.ENCRYPTION_SECRET || process.env.ENCRYPTION_SECRET || '';
-  const isSkillAuth = isWeb && isValidSkillKey(params, encryptionSecret);
 
-  // Defense in depth: web requests must carry a user IMS Bearer token, a verified Coworker
-  // skill key, or be an Adobe I/O Events webhook delivery.
-  if (isWeb && isRuntimeEnvironment() && !token && !isIoEvent && !isSkillAuth) {
+  // Defense in depth: every web request inside Runtime must carry a user IMS Bearer token
+  // (in addition to `require-adobe-auth: true` enforced at the Runtime API gateway).
+  if (isWeb && isRuntimeEnvironment() && !token) {
     throw new PublicError('Authentication required.', 401);
   }
 
-  // I/O Events webhook deliveries and Coworker skill calls can never override the deployment-configured AEM host
-  const { aemHost, isConfiguredHost } =
-    isIoEvent || isSkillAuth
-      ? resolveAemHost({ AEM_HOST: params.AEM_HOST, AEM_AUTHOR_URL: params.AEM_AUTHOR_URL })
-      : resolveAemHost(params);
+  // Non-web I/O Events invocations can never override the deployment-configured AEM host.
+  const { aemHost, isConfiguredHost } = isIoEvent
+    ? resolveAemHost({ AEM_HOST: params.AEM_HOST, AEM_AUTHOR_URL: params.AEM_AUTHOR_URL })
+    : resolveAemHost(params);
 
-  // Technical-account credentials are reserved for trusted non-web invocations, verified
-  // I/O Events webhooks, or verified Coworker skill requests against the configured AEM host.
+  // Technical-account credentials are STRICTLY reserved for non-web Runtime invocations
+  // (`ingest-event`, `web: 'no'`) against the deployment-configured AEM host.
+  // Public web actions NEVER receive service credentials.
   const serviceCredentials =
-    (!isWeb || ((isIoEvent || isSkillAuth) && !token)) &&
-    isConfiguredHost &&
-    (params.AEM_SC_JSON || params.AEM_DEV_TOKEN)
+    !isWeb && isConfiguredHost && (params.AEM_SC_JSON || params.AEM_DEV_TOKEN)
       ? { scJson: params.AEM_SC_JSON || '', devToken: params.AEM_DEV_TOKEN || '' }
       : null;
 
@@ -113,7 +82,6 @@ function buildActionContext(params = {}) {
     encryptionSecret,
     isWeb,
     isIoEvent,
-    isSkillAuth,
     maintenanceOpsEnabled: isTruthyFlag(params.ENABLE_MAINTENANCE_OPS)
   };
 }
@@ -121,6 +89,5 @@ function buildActionContext(params = {}) {
 module.exports = {
   corsHeaders,
   buildActionContext,
-  isAdobeIoEventPayload,
-  deriveSkillKey
+  isAdobeIoEventPayload
 };

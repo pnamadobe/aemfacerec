@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { attach } from '@adobe/uix-guest';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../utils/hash-router';
 import {
   View,
   Flex,
@@ -306,7 +306,22 @@ export default function AssetDetailsSidePanel() {
         },
         { aemHost, imsToken, imsOrg }
       );
-      setAssetData(facesRes);
+      setAssetData((prev) => {
+        if (!prev || !Array.isArray(prev.faces) || !Array.isArray(facesRes?.faces)) {
+          return facesRes;
+        }
+        const prevAvatarByFaceId = new Map(
+          prev.faces.filter((f) => f?.faceId && f?.avatarDataUrl).map((f) => [f.faceId, f.avatarDataUrl])
+        );
+        return {
+          ...facesRes,
+          faces: facesRes.faces.map((f) =>
+            f && !f.avatarDataUrl && prevAvatarByFaceId.has(f.faceId)
+              ? { ...f, avatarDataUrl: prevAvatarByFaceId.get(f.faceId) }
+              : f
+          )
+        };
+      });
 
       const effectivePath = facesRes?.assetPath || assetPath || '';
       const effectiveName = facesRes?.assetTitle || assetName || '';
@@ -1025,16 +1040,33 @@ export default function AssetDetailsSidePanel() {
         )}
 
         {/* Interactive Bounding Box Locator (for Static Images) */}
-        {!isVideoAssetView && faces.length > 0 && (
+        {!isVideoAssetView && faces.length > 0 && (() => {
+          const imgW = Number(assetData?.imageWidth) || 0;
+          const imgH = Number(assetData?.imageHeight) || 0;
+          const hasDims = imgW > 0 && imgH > 0;
+          const isPortrait = hasDims && imgH > imgW;
+          const aspectRatio = hasDims ? `${imgW} / ${imgH}` : '16 / 9';
+          return (
           <View>
             <Text UNSAFE_style={{ fontSize: 11, color: '#64748b', display: 'block', marginBottom: 6 }}>
               FACE LOCATIONS IN ASSET (HOVER AVATAR TO HIGHLIGHT)
             </Text>
             <div
               style={{
+                display: 'flex',
+                justifyContent: 'center',
+                alignItems: 'center',
+                width: '100%'
+              }}
+            >
+            <div
+              style={{
                 position: 'relative',
-                width: '100%',
-                height: 150,
+                aspectRatio,
+                width: isPortrait ? 'auto' : '100%',
+                height: isPortrait ? 220 : 'auto',
+                maxWidth: '100%',
+                maxHeight: 220,
                 borderRadius: 8,
                 background: 'linear-gradient(135deg, #1e293b 0%, #334155 100%)',
                 overflow: 'hidden',
@@ -1045,9 +1077,13 @@ export default function AssetDetailsSidePanel() {
                 style={{
                   position: 'absolute',
                   bottom: 6,
-                  left: 10,
+                  left: 8,
+                  right: 8,
                   fontSize: 11,
-                  color: '#94a3b8'
+                  color: '#94a3b8',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap'
                 }}
               >
                 {assetData?.assetTitle || hostContext.assetPath?.split('/').pop()}
@@ -1099,8 +1135,10 @@ export default function AssetDetailsSidePanel() {
                 );
               })}
             </div>
+            </div>
           </View>
-        )}
+          );
+        })()}
 
         {/* Detected Face Avatar Cards */}
         {loading ? (

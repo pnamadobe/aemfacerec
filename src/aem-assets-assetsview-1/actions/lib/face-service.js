@@ -461,20 +461,41 @@ async function createFaceService({
       assetCount: uniqueAssets.size,
       coverFaceId: coverFace?.faceId || null,
       createdAt: group.createdAt,
-      updatedAt: group.updatedAt
+      updatedAt: group.updatedAt,
+      namedAt: group.namedAt || null
     };
     if (includeCover) summary.coverAvatarDataUrl = coverFace?.avatarDataUrl || null;
     return summary;
   }
 
+  function parseTimestampMs(value) {
+    if (!value) return 0;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
   /**
-   * Named people first, then by size; ties broken by name and id so paging is stable.
+   * Named people first in most-recently-named-first order (falling back to updatedAt/createdAt
+   * for legacy groups), followed by unnamed people ordered by highest assetCount first and then
+   * alphabetical (natural numeric) order within each count.
+   * Ties are broken by displayName and groupId so paging is stable.
    */
   function compareGroupSummaries(a, b) {
     if (a.isNamed !== b.isNamed) return a.isNamed ? -1 : 1;
-    if (b.faceCount !== a.faceCount) return b.faceCount - a.faceCount;
-    const byName = a.displayName.localeCompare(b.displayName);
-    return byName !== 0 ? byName : a.groupId.localeCompare(b.groupId);
+    if (a.isNamed) {
+      const aNamedMs = parseTimestampMs(a.namedAt || a.updatedAt || a.createdAt);
+      const bNamedMs = parseTimestampMs(b.namedAt || b.updatedAt || b.createdAt);
+      if (bNamedMs !== aNamedMs) return bNamedMs - aNamedMs;
+    } else if (b.assetCount !== a.assetCount) {
+      return b.assetCount - a.assetCount;
+    }
+    const byName = a.displayName.localeCompare(b.displayName, undefined, {
+      numeric: true,
+      sensitivity: 'base'
+    });
+    if (byName !== 0) return byName;
+    const byExactName = a.displayName.localeCompare(b.displayName);
+    return byExactName !== 0 ? byExactName : a.groupId.localeCompare(b.groupId);
   }
 
   function matchesGroupFilter(summary, filter, query) {
@@ -1404,10 +1425,10 @@ async function createFaceService({
 
     const buffer = imageBuffer || (await aemClient.fetchAssetRenditionBuffer(resolvedPath));
 
-    // 3. Tiny images (logos, icons) can't contain usable faces
+    // 3. Read image dimensions (used for minImageSize check and true aspect-ratio UI locator)
     const minSize = Number(settings.minImageSize) || 0;
-    const dims = minSize > 0 ? getImageDimensions(buffer) : null;
-    if (dims && Math.min(dims.width, dims.height) < minSize) {
+    const dims = getImageDimensions(buffer);
+    if (minSize > 0 && dims && Math.min(dims.width, dims.height) < minSize) {
       return skippedResult(
         resolvedPath,
         'too-small',
@@ -1514,6 +1535,9 @@ async function createFaceService({
       assetPath: resolvedPath,
       assetTitle: resolvedTitle,
       faceIds: newFaceIds,
+      ...(dims && dims.width > 0 && dims.height > 0
+        ? { imageWidth: dims.width, imageHeight: dims.height }
+        : {}),
       ...(previewDataUrl ? { previewDataUrl } : {}),
       scannedAt: now,
       updatedAt: now
@@ -1545,6 +1569,91 @@ async function createFaceService({
       metadataSynced: sync.failed.length === 0,
       metadataSyncError: sync.failed[0]?.error || null,
       faces: enrichedFaces
+    };
+  }
+
+  function shouldEnforceAssetPermissions(skipPermissionCheck = false) {
+    if (skipPermissionCheck) return false;
+    if (
+      typeof aemClient?.filterReadableAssetPaths === 'function' ||
+      typeof aemClient?.canReadAsset === 'function'
+    ) {
+      return Boolean(aemHost);
+    }
+    return false;
+  }
+
+  async function resolveReadablePaths(candidatePaths = [], { skipPermissionCheck = false } = {}) {
+    if (!shouldEnforceAssetPermissions(skipPermissionCheck)) return null;
+    if (typeof aemClient.filterReadableAssetPaths === 'function') {
+      return aemClient.filterReadableAssetPaths(candidatePaths);
+    }
+    const readable = new Set();
+    const unique = new Set();
+    for (const p of candidatePaths || []) {
+      const norm = safeNormalizeDamPath(p);
+      if (norm) unique.add(norm);
+    }
+    for (const norm of unique) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await aemClient.canReadAsset(norm)) {
+        readable.add(norm);
+      }
+    }
+    return readable;
+  }
+
+  /**
+   * Returns a read-only view of `db` filtered strictly to assets the caller is authorized
+   * to read in AEM. Faces, cover avatars, groups, and asset records from unreadable DAM
+   * paths are excluded before any avatar hydration or response serialization.
+   */
+  async function filterDatabaseByReadableAssets(db, { skipPermissionCheck = false } = {}) {
+    if (!shouldEnforceAssetPermissions(skipPermissionCheck)) return db;
+    const candidatePaths = [];
+    for (const a of Object.values(db.assets || {})) {
+      if (a?.assetPath) candidatePaths.push(a.assetPath);
+    }
+    for (const f of Object.values(db.faces || {})) {
+      if (f?.assetPath) candidatePaths.push(f.assetPath);
+    }
+    const readablePaths = await resolveReadablePaths(candidatePaths, { skipPermissionCheck });
+    if (!readablePaths) return db;
+
+    const faces = {};
+    for (const [fId, f] of Object.entries(db.faces || {})) {
+      const norm = safeNormalizeDamPath(f?.assetPath);
+      if (norm && readablePaths.has(norm)) {
+        faces[fId] = f;
+      }
+    }
+
+    const assets = {};
+    for (const [aId, a] of Object.entries(db.assets || {})) {
+      const norm = safeNormalizeDamPath(a?.assetPath);
+      if (norm && readablePaths.has(norm)) {
+        assets[aId] = a;
+      }
+    }
+
+    const groups = {};
+    for (const [gId, g] of Object.entries(db.groups || {})) {
+      if (!g) continue;
+      const visibleFaceIds = (g.faceIds || []).filter((id) => Boolean(faces[id]));
+      if (visibleFaceIds.length === 0) continue;
+      const coverFaceId = g.coverFaceId && faces[g.coverFaceId] ? g.coverFaceId : visibleFaceIds[0];
+      groups[gId] = {
+        ...g,
+        faceIds: visibleFaceIds,
+        coverFaceId
+      };
+    }
+
+    return {
+      ...db,
+      faces,
+      assets,
+      groups
     };
   }
 
@@ -1725,7 +1834,11 @@ async function createFaceService({
      * `Person #N` placeholders, plus a folder-level rollup of people appearing in the folder.
      * Read-only: never triggers AWS Rekognition scans.
      */
-    async getFolderFaces({ folderPath = '/content/dam', includeSubfolders = false } = {}) {
+    async getFolderFaces({
+      folderPath = '/content/dam',
+      includeSubfolders = false,
+      skipPermissionCheck = false
+    } = {}) {
       const cleanFolder = assertDamPath(folderPath || '/content/dam', 'folder path').replace(
         /\/+$/,
         ''
@@ -1736,14 +1849,18 @@ async function createFaceService({
       ]);
 
       let browsed = { folderPath: cleanFolder, folders: [], assets: [], excludedAssetCount: 0 };
-      let liveBrowseSucceeded = false;
-      try {
-        browsed = await aemClient.browseDamFolder(cleanFolder, {
-          allowedImageTypes: getEffectiveAllowedMediaTypes(settings)
-        });
-        liveBrowseSucceeded = Boolean(aemHost && (browsed.assets?.length > 0 || browsed.folders?.length > 0));
-      } catch (e) {
-        // Fallback to indexed assets in db.assets if live AEM folder browse is unavailable
+      if (aemHost) {
+        try {
+          browsed = await aemClient.browseDamFolder(cleanFolder, {
+            allowedImageTypes: getEffectiveAllowedMediaTypes(settings)
+          });
+        } catch (e) {
+          if (e && e.expose) throw e;
+          throw new PublicError(
+            'Unable to browse this AEM folder. Check that the folder exists and that you have read access.',
+            403
+          );
+        }
       }
 
       const byPath = new Map();
@@ -1758,7 +1875,8 @@ async function createFaceService({
         });
       }
 
-      if (!liveBrowseSucceeded || includeSubfolders) {
+      if (!aemHost || includeSubfolders) {
+        const subfolderCandidates = [];
         for (const rec of Object.values(db.assets || {})) {
           if (!rec || !rec.assetPath) continue;
           const normPath = safeNormalizeDamPath(rec.assetPath);
@@ -1768,13 +1886,24 @@ async function createFaceService({
             ? parentDir === cleanFolder || normPath.startsWith(`${cleanFolder}/`)
             : parentDir === cleanFolder;
           if (inScope) {
-            byPath.set(normPath, {
-              assetId: rec.assetId,
-              assetPath: normPath,
-              assetTitle: rec.assetTitle || normPath.split('/').pop(),
-              indexedRecord: rec
-            });
+            subfolderCandidates.push({ rec, normPath });
           }
+        }
+        const readableSubPaths =
+          subfolderCandidates.length > 0
+            ? await resolveReadablePaths(
+                subfolderCandidates.map((c) => c.normPath),
+                { skipPermissionCheck }
+              )
+            : null;
+        for (const { rec, normPath } of subfolderCandidates) {
+          if (readableSubPaths && !readableSubPaths.has(normPath)) continue;
+          byPath.set(normPath, {
+            assetId: rec.assetId,
+            assetPath: normPath,
+            assetTitle: rec.assetTitle || normPath.split('/').pop(),
+            indexedRecord: rec
+          });
         }
       }
 
@@ -1962,7 +2091,13 @@ async function createFaceService({
     /**
      * Retrieves all detected faces and metadata for a specific AEM asset (by assetId, assetPath, or assetName).
      */
-    async getAssetFaces({ assetId, assetPath, assetName, settingsPromise = null }) {
+    async getAssetFaces({
+      assetId,
+      assetPath,
+      assetName,
+      settingsPromise = null,
+      skipPermissionCheck = false
+    }) {
       const [assetsMap, settings] = await Promise.all([
         typeof storage.getAssetsMap === 'function'
           ? storage.getAssetsMap()
@@ -2035,6 +2170,19 @@ async function createFaceService({
         };
       }
 
+      // Enforce caller's AEM read permission on the underlying DAM asset before exposing
+      // indexed faces, cropped avatars, or asset metadata.
+      if (shouldEnforceAssetPermissions(skipPermissionCheck)) {
+        const targetPath = safeNormalizeDamPath(assetRecord.assetPath || decodedPath);
+        const canRead =
+          targetPath && typeof aemClient.canReadAsset === 'function'
+            ? await aemClient.canReadAsset(targetPath)
+            : false;
+        if (!canRead) {
+          throw new PublicError('You do not have permission to access this asset in AEM.', 403);
+        }
+      }
+
       if (!Array.isArray(assetRecord.faceIds) || assetRecord.faceIds.length === 0) {
         return {
           ...assetRecord,
@@ -2051,14 +2199,29 @@ async function createFaceService({
 
       const db = await storage.getDatabase({ readOnly: true });
       const rawFacesOnAsset = (assetRecord.faceIds || []).map((id) => db.faces[id]).filter(Boolean);
-      if (typeof storage.hydrateFaceAvatars === 'function') {
-        await storage.hydrateFaceAvatars(rawFacesOnAsset);
-      }
+      const dimsPromise =
+        (!assetRecord.imageWidth || !assetRecord.imageHeight) &&
+        aemHost &&
+        assetRecord.assetPath &&
+        typeof aemClient.getAssetInfo === 'function'
+          ? aemClient.getAssetInfo(assetRecord.assetPath).catch(() => null)
+          : Promise.resolve(null);
+      const [, liveAssetInfo] = await Promise.all([
+        typeof storage.hydrateFaceAvatars === 'function'
+          ? storage.hydrateFaceAvatars(rawFacesOnAsset)
+          : Promise.resolve(),
+        dimsPromise
+      ]);
+      const resolvedWidth = assetRecord.imageWidth || liveAssetInfo?.imageWidth || null;
+      const resolvedHeight = assetRecord.imageHeight || liveAssetInfo?.imageHeight || null;
       const computed = computeAssetFaceMetadata(assetRecord, db.faces, db.groups, settings);
       const enrichedFaces = buildAssetFacesView(assetRecord, db.faces, db.groups);
 
       return {
         ...assetRecord,
+        ...(resolvedWidth && resolvedHeight
+          ? { imageWidth: resolvedWidth, imageHeight: resolvedHeight }
+          : {}),
         aemHost: aemHost || null,
         scanned: true,
         faceCount: computed.faceCount,
@@ -2089,9 +2252,11 @@ async function createFaceService({
       groupIds = null,
       personNames = null,
       matchMode = 'any',
-      limit = 100
+      limit = 100,
+      skipPermissionCheck = false
     } = {}) {
-      const db = await storage.getDatabase({ readOnly: true });
+      const rawDb = await storage.getDatabase({ readOnly: true });
+      const db = await filterDatabaseByReadableAssets(rawDb, { skipPermissionCheck });
       const maxResults = clampInt(limit, { min: 1, max: 500, fallback: 100 });
       const normalizedMode = String(matchMode || 'any').toLowerCase() === 'all' ? 'all' : 'any';
 
@@ -2100,7 +2265,12 @@ async function createFaceService({
       const targetGroupIdSet = new Set();
 
       if (assetId || assetPath || assetName) {
-        const assetRes = await this.getAssetFaces({ assetId, assetPath, assetName });
+        const assetRes = await this.getAssetFaces({
+          assetId,
+          assetPath,
+          assetName,
+          skipPermissionCheck
+        });
         sourceDedupeKey = safeNormalizeDamPath(assetRes.assetPath) || stripUrnPrefix(assetRes.assetId) || '';
         const sortedFaces = [...(assetRes.faces || [])].sort(
           (a, b) => (Number(a.boundingBox?.left) || 0) - (Number(b.boundingBox?.left) || 0)
@@ -2251,11 +2421,19 @@ async function createFaceService({
      * Lists Face Groups one page at a time (filtered and searched server-side) so the
      * response stays well under the 1 MB Runtime limit however many groups exist.
      */
-    async listGroups({ offset = 0, limit = GROUP_PAGE_SIZE, filter = 'all', query = '', settingsPromise = null } = {}) {
-      const [db, settings] = await Promise.all([
+    async listGroups({
+      offset = 0,
+      limit = GROUP_PAGE_SIZE,
+      filter = 'all',
+      query = '',
+      settingsPromise = null,
+      skipPermissionCheck = false
+    } = {}) {
+      const [rawDb, settings] = await Promise.all([
         storage.getDatabase({ readOnly: true }),
         settingsPromise || storage.getSettings()
       ]);
+      const db = await filterDatabaseByReadableAssets(rawDb, { skipPermissionCheck });
 
       const pageOffset = clampInt(offset, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
       const pageLimit = clampInt(limit, { min: 1, max: MAX_GROUP_PAGE_SIZE, fallback: GROUP_PAGE_SIZE });
@@ -2306,8 +2484,14 @@ async function createFaceService({
      * `MAX_GROUP_OPTIONS_WITH_AVATARS` groups so dropdown items can render a face thumbnail
      * while keeping the response well under the 1 MB Runtime payload limit.
      */
-    async listGroupOptions({ query = '', limit = MAX_GROUP_OPTIONS, includeAvatars = true } = {}) {
-      const db = await storage.getDatabase({ readOnly: true });
+    async listGroupOptions({
+      query = '',
+      limit = MAX_GROUP_OPTIONS,
+      includeAvatars = true,
+      skipPermissionCheck = false
+    } = {}) {
+      const rawDb = await storage.getDatabase({ readOnly: true });
+      const db = await filterDatabaseByReadableAssets(rawDb, { skipPermissionCheck });
       const optionLimit = clampInt(limit, { min: 1, max: MAX_GROUP_OPTIONS, fallback: MAX_GROUP_OPTIONS });
       const normalizedQuery = String(query || '').trim().toLowerCase().slice(0, 200);
 
@@ -2347,8 +2531,14 @@ async function createFaceService({
     /**
      * Returns one group with a page of its member faces (including avatars).
      */
-    async getGroup({ groupId, faceOffset = 0, faceLimit = GROUP_FACES_PAGE_SIZE } = {}) {
-      const db = await storage.getDatabase({ readOnly: true });
+    async getGroup({
+      groupId,
+      faceOffset = 0,
+      faceLimit = GROUP_FACES_PAGE_SIZE,
+      skipPermissionCheck = false
+    } = {}) {
+      const rawDb = await storage.getDatabase({ readOnly: true });
+      const db = await filterDatabaseByReadableAssets(rawDb, { skipPermissionCheck });
       const group = db.groups[groupId];
       if (!group) {
         throw new PublicError(`Face Group '${groupId}' not found.`, 404);
@@ -2390,8 +2580,10 @@ async function createFaceService({
       if (cleanName && cleanName.length > 200) {
         throw new PublicError('Group names must be 200 characters or fewer.');
       }
+      const now = new Date().toISOString();
       group.name = cleanName;
-      group.updatedAt = new Date().toISOString();
+      group.namedAt = cleanName ? now : null;
+      group.updatedAt = now;
 
       const affectedAssetIds = (group.faceIds || [])
         .map((fId) => db.faces[fId]?.assetId)
@@ -2476,7 +2668,8 @@ async function createFaceService({
         coverFaceId: validFaceIds[0],
         faceIds: validFaceIds,
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
+        namedAt: cleanNewName ? now : null
       };
 
       for (const fId of validFaceIds) {
@@ -2624,6 +2817,7 @@ async function createFaceService({
         // If targetGroup is unnamed and source group had a name, inherit the source group's name
         if (!targetGroup.name && srcGroup.name) {
           targetGroup.name = srcGroup.name;
+          targetGroup.namedAt = srcGroup.namedAt || now;
         }
 
         delete db.groups[srcId];
@@ -2819,7 +3013,8 @@ async function createFaceService({
           coverFaceId: 'face-sarah-1',
           faceIds: ['face-sarah-1', 'face-sarah-2'],
           createdAt: now,
-          updatedAt: now
+          updatedAt: now,
+          namedAt: now
         },
         grp_marcus02: {
           groupId: 'grp_marcus02',
@@ -2828,7 +3023,8 @@ async function createFaceService({
           coverFaceId: 'face-marcus-1',
           faceIds: ['face-marcus-1', 'face-marcus-2'],
           createdAt: now,
-          updatedAt: now
+          updatedAt: now,
+          namedAt: now
         },
         grp_unnamed03: {
           groupId: 'grp_unnamed03',

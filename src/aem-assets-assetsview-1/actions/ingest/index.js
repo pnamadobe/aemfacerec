@@ -1,7 +1,7 @@
 const { createFaceService } = require('../lib/face-service');
 const { createStorage } = require('../lib/storage');
 const { corsHeaders: buildCors, buildActionContext } = require('../lib/action-context');
-const { PublicError, isRuntimeEnvironment, errorResponse } = require('../lib/security');
+const { PublicError, assertDamPath, isRuntimeEnvironment, errorResponse } = require('../lib/security');
 
 const CHALLENGE_PATTERN = /^[A-Za-z0-9_.\-+~=/]{1,512}$/;
 
@@ -78,8 +78,14 @@ async function main(params = {}) {
     return { statusCode: 200, headers: corsHeaders, body: {} };
   }
 
-  // Adobe I/O Events Webhook Challenge verification
-  if (params.challenge && CHALLENGE_PATTERN.test(String(params.challenge))) {
+  // Adobe I/O Events challenge verification is only honored for non-web Runtime invocations
+  // (`ingest-event`); public web requests on `ingest` require Adobe IMS auth at the gateway.
+  if (
+    !params.__ow_method &&
+    !params.__ow_headers &&
+    params.challenge &&
+    CHALLENGE_PATTERN.test(String(params.challenge))
+  ) {
     return {
       statusCode: 200,
       headers: corsHeaders,
@@ -108,7 +114,7 @@ async function main(params = {}) {
       operation === 'getVideoStreamUrl' ||
       operation === 'ingestVideoFrames'
     ) {
-      if (ctx.isWeb && isRuntimeEnvironment() && !ctx.token && !ctx.isSkillAuth) {
+      if (ctx.isWeb && isRuntimeEnvironment() && !ctx.token) {
         throw new PublicError('Authentication required.', 401);
       }
     }
@@ -122,6 +128,13 @@ async function main(params = {}) {
     }
 
     if (operation === 'ingestVideoFrames') {
+      const settings = await storage.getSettings({ includeDecryptedSecret: false });
+      if (!settings.awsGovernanceAcknowledged) {
+        throw new PublicError(
+          'Facial recognition is disabled until an AEM Administrator confirms the Third-Party Processing, Biometric Data & Demo-Use Notice in Settings.',
+          403
+        );
+      }
       if (!params.assetPath && !params.assetId) {
         return {
           statusCode: 400,
@@ -158,6 +171,14 @@ async function main(params = {}) {
           headers: corsHeaders,
           body: { error: 'folderPath is required for scanFolder operation.' }
         };
+      }
+      assertDamPath(params.folderPath, 'folder path');
+      const settings = await storage.getSettings({ includeDecryptedSecret: false });
+      if (!settings.awsGovernanceAcknowledged) {
+        throw new PublicError(
+          'Facial recognition is disabled until an AEM Administrator confirms the Third-Party Processing, Biometric Data & Demo-Use Notice in Settings.',
+          403
+        );
       }
       const result = await faceService.scanFolder({
         folderPath: params.folderPath,
@@ -202,10 +223,9 @@ async function main(params = {}) {
     }
 
     // If invoked directly from the UI ("Scan / Re-scan Asset") with a user token, force=true
-    // bypasses the folder check. Unauthenticated I/O Event webhooks are ALWAYS force=false so
-    // they strictly require the Face Recognition Processing Profile on the folder.
-    const isManualTrigger =
-      Boolean(ctx.token || ctx.isSkillAuth || !ctx.isWeb) && parseFlag(params.force, false);
+    // bypasses the folder check. Background I/O Event deliveries (`ingest-event`, `web: 'no'`)
+    // default to force=false so they strictly require the Face Recognition Processing Profile.
+    const isManualTrigger = Boolean(ctx.token || !ctx.isWeb) && parseFlag(params.force, false);
 
     // R10: I/O Event idempotency — skip duplicate/retry deliveries of the same event
     if (!isManualTrigger && eventId) {
@@ -223,6 +243,27 @@ async function main(params = {}) {
           }
         };
       }
+    }
+
+    const settingsForIngest = await storage.getSettings({ includeDecryptedSecret: false });
+    if (!settingsForIngest.awsGovernanceAcknowledged) {
+      if (ctx.isIoEvent) {
+        return {
+          statusCode: 200,
+          headers: corsHeaders,
+          body: {
+            skipped: true,
+            assetPath,
+            reasonCode: 'governance-not-acknowledged',
+            reason:
+              'Facial recognition is disabled until an AEM Administrator confirms the Third-Party Processing, Biometric Data & Demo-Use Notice in Settings.'
+          }
+        };
+      }
+      throw new PublicError(
+        'Facial recognition is disabled until an AEM Administrator confirms the Third-Party Processing, Biometric Data & Demo-Use Notice in Settings.',
+        403
+      );
     }
 
     let result;

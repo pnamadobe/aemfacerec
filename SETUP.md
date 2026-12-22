@@ -126,7 +126,7 @@ So that recognized people appear on Asset Details / Properties and in the left S
    # Keep false in production (enables seed/clear/export/import operations)
    ENABLE_MAINTENANCE_OPS=false
    ```
-   > **Security notes:** `groups` and `settings` enforce `require-adobe-auth: true` at the Runtime gateway, while `ingest` enforces user IMS Bearer token authentication inside `buildActionContext()` (so Adobe I/O Events `GET ?challenge=` verification probes and webhook `POST` deliveries can reach the action without `x-gw-ims-org-id` headers). Web actions call AEM with the **signed-in user's** token and never with the technical account. As a result, users can only scan and tag assets they are allowed to modify in AEM. See [`SECURITY_AUDIT.md`](./SECURITY_AUDIT.md).
+   > **Security notes:** All public web actions (`ingest`, `groups`, `settings`) enforce `require-adobe-auth: true` at the Runtime gateway and call AEM strictly with the **signed-in user's** IMS Bearer token (never service credentials). Background Adobe I/O Events must target the non-web `ingest-event` action (`web: 'no'`). Face-index reads enforce the caller's AEM asset read permissions, and administrator checks fail closed. See [`SECURITY_AUDIT.md`](./SECURITY_AUDIT.md).
 3. Select your Adobe Developer Console project & workspace (`Stage` or `Production`), download the workspace config, and deploy:
    ```bash
    aio login
@@ -162,15 +162,9 @@ To have AEM automatically invoke the extension whenever an image finishes upload
    - Check the **`OAuth Server-to-Server`** checkbox (keep the default credential name or enter `AEM Face Rec Event Cred`) and click **Next**.
 6. **Step 4 — Event Registration Details & Delivery Method**:
    - **Event registration name**: `AEM Face Recognition Upload Trigger`
-   - **How to receive events** (choose either option):
-     - **Option A — `Runtime Action` (Recommended)**:
-       - Select **`aem-assets-assetsview-1/ingest-event`** *(the non-web `web: 'no'` action entry in `ext.config.yaml`)*.
-     - **Option B — `Webhook` (with OAuth Server-to-Server IMS auth enabled)**:
-       - **Delivery style**: Select **`Single`** *(so each uploaded asset gets its own dedicated Runtime invocation)*.
-       - **Webhook URL**: Paste your deployed `ingest` Web Action URL:
-         ```text
-         https://<your-namespace>.adobeio-static.net/api/v1/web/aem-assets-assetsview-1/ingest
-         ```
+   - **How to receive events**:
+     - Select **`Runtime Action`** and choose **`aem-assets-assetsview-1/ingest-event`** *(the non-web `web: 'no'` action entry in `ext.config.yaml`)*.
+     - *(Note: Public unauthenticated webhooks are intentionally disabled; all public web actions enforce `require-adobe-auth: true`.)*
    - Click **Save configured events**.
 
 ---
@@ -204,6 +198,6 @@ To have AEM automatically invoke the extension whenever an image finishes upload
 | :--- | :--- |
 | **AWS Error: `not authorized to perform: rekognition:DescribeCollection`** | The IAM user does not have Rekognition permissions attached yet. In AWS Console -> **IAM > Users > `<your-user>` > Add permissions > Attach policies directly**, attach **`AmazonRekognitionFullAccess`**. |
 | **AEM Processing Profile `Save` button is disabled** | AEM does not allow saving an empty Processing Profile. On the **Basic** tab of the Processing Profile, check **`Create FPO rendition`** (leave the **Custom** tab empty) and click **Save**. |
-| **`Runtime Action` dropdown is not shown in Developer Console Add Event wizard** | Adobe Developer Console only lists actions with `web: 'no'` in the `Runtime Action` dropdown (`aem-assets-assetsview-1/ingest-event`), or you can select **`Webhook`** (Delivery style: **`Single`**) and paste the `.../api/v1/web/aem-assets-assetsview-1/ingest` URL. |
+| **`Runtime Action` dropdown is not shown in Developer Console Add Event wizard** | Adobe Developer Console lists non-web (`web: 'no'`) actions in the `Runtime Action` dropdown. Ensure `aem-assets-assetsview-1/ingest-event` is deployed (`npx aio app deploy --force-deploy`) in the same workspace as your event registration. Public unauthenticated webhooks are intentionally disabled for security. |
 | **`Face Groups` button disappears after a hard browser refresh** | Before an extension is published org-wide in Developer Console / Admin Console, AEM Assets View only loads it inside the preview session initiated by the `https://experience.adobe.com/aem/extension-manager/preview/...` URL. Re-open via the preview link or publish the Production workspace in Developer Console. |
-| **Adobe I/O Events webhook registration marked `UNSTABLE` or `verification_failed`** | Ensure `ingest` in `ext.config.yaml` has `require-adobe-auth: false` at the Runtime gateway (user auth is enforced in-code via `buildActionContext()`), redeploy (`npx aio app deploy --force-deploy`), and click **Update / Save** on the event registration in Adobe Developer Console to re-verify and reset its status to `VERIFIED`. |
+| **Adobe I/O Events delivery fails** | Verify your event registration targets **Runtime Action → `aem-assets-assetsview-1/ingest-event`** (not the web `ingest` URL) and that `AEM_SC_JSON` (OAuth Server-to-Server credentials) is configured in `.env`. |

@@ -350,12 +350,27 @@ test('6. Runtime Action entry points (ingest, groups, settings) handle requests 
   assert.deepEqual(assetFacesRes.body.faceNames, ['Sarah Jenkins', 'Marcus Vance', 'Person #3']);
 
   // 4. Toggle `includeUnnamedInMetadata: false` via settings Runtime Action and verify auto-resync
-  const saveSettingsRes = await settingsAction.main({
-    operation: 'saveSettings',
-    settings: { includeUnnamedInMetadata: false }
-  });
-  assert.equal(saveSettingsRes.statusCode, 200);
-  assert.equal(saveSettingsRes.body.settings.includeUnnamedInMetadata, false);
+  //    (requires verified AEM Administrator from fail-closed currentuser.json)
+  const origFetch = global.fetch;
+  global.fetch = async (url) => {
+    if (String(url).includes('/libs/granite/security/currentuser.json')) {
+      const body = JSON.stringify({ authorizableId: 'admin', memberOf: ['administrators'] });
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => body, json: async () => JSON.parse(body) };
+    }
+    const body = JSON.stringify({});
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => body, json: async () => ({}) };
+  };
+  try {
+    const saveSettingsRes = await settingsAction.main({
+      operation: 'saveSettings',
+      AEM_HOST: 'https://author-p1-e1.adobeaemcloud.com',
+      settings: { includeUnnamedInMetadata: false }
+    });
+    assert.equal(saveSettingsRes.statusCode, 200);
+    assert.equal(saveSettingsRes.body.settings.includeUnnamedInMetadata, false);
+  } finally {
+    global.fetch = origFetch;
+  }
 
   const assetAfterToggle = await groupsAction.main({
     operation: 'getAssetFaces',

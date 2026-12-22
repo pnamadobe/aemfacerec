@@ -4,7 +4,7 @@ const path = require('path');
 // Copies the PDF.js build into web-src as plain `.txt` files. The bundler would otherwise try to
 // parse PDF.js (it has Node-only branches); as raw assets they are just copied, and the viewer
 // turns them into blob: URLs at runtime.
-const FILES = ['pdf.min.js', 'pdf.worker.min.js'];
+const FILES = ['pdf.min.mjs', 'pdf.worker.min.mjs'];
 
 module.exports = (config) => {
   const rootDir = (config && config.root) || process.cwd();

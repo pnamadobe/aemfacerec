@@ -275,6 +275,7 @@ test('R10: duplicate I/O Events with the same event id are skipped on the second
     await storage.saveSettings({
       awsAccessKeyId: 'AKIA',
       awsSecretAccessKey: 'secret',
+      awsGovernanceAcknowledged: true,
       requireProcessingProfile: false,
       enabledFolders: ['/content/dam']
     });

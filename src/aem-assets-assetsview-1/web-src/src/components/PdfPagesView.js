@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 // PDF.js is shipped as raw text assets (see hooks/pre-build.js) because the bundler cannot parse
 // its Node-only branches. It is turned into blob: URLs at runtime, only when a contract is shown.
-import pdfLibUrl from 'url:../vendor/pdf.min.js.txt';
-import workerUrl from 'url:../vendor/pdf.worker.min.js.txt';
+import pdfLibUrl from 'url:../vendor/pdf.min.mjs.txt';
+import workerUrl from 'url:../vendor/pdf.worker.min.mjs.txt';
 
 let pdfLibPromise = null;
 async function toBlobUrl(url) {
@@ -17,14 +17,29 @@ function loadPdfJs() {
     pdfLibPromise = Promise.all([toBlobUrl(pdfLibUrl), toBlobUrl(workerUrl)]).then(
       ([libBlobUrl, workerBlobUrl]) =>
         new Promise((resolve, reject) => {
-          const script = document.createElement('script');
-          script.src = libBlobUrl;
-          script.onload = () => {
+          const eventName = `facerec-pdfjs-ready-${Date.now()}`;
+          const cleanup = () => {
+            window.removeEventListener(eventName, onReady);
+          };
+          const onReady = () => {
+            cleanup();
             if (!window.pdfjsLib) return reject(new Error('PDF viewer failed to initialize.'));
             window.pdfjsLib.GlobalWorkerOptions.workerSrc = workerBlobUrl;
             return resolve(window.pdfjsLib);
           };
-          script.onerror = () => reject(new Error('PDF viewer failed to load.'));
+          window.addEventListener(eventName, onReady, { once: true });
+
+          const loaderCode = `import * as pdfjsLib from ${JSON.stringify(libBlobUrl)}; window.pdfjsLib = pdfjsLib; window.dispatchEvent(new Event(${JSON.stringify(eventName)}));`;
+          const loaderBlobUrl = URL.createObjectURL(
+            new Blob([loaderCode], { type: 'text/javascript' })
+          );
+          const script = document.createElement('script');
+          script.type = 'module';
+          script.src = loaderBlobUrl;
+          script.onerror = () => {
+            cleanup();
+            reject(new Error('PDF viewer failed to load.'));
+          };
           document.head.appendChild(script);
         })
     );

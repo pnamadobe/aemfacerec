@@ -217,7 +217,7 @@ test('S9: tokens passed as a body/query parameter are ignored', () => {
   assert.equal(ctx.token, '');
 });
 
-test('S1: anonymous web requests are rejected inside Runtime (while I/O Events webhook payloads are accepted onto the force=false path)', async () => {
+test('S1: anonymous web requests and forged public webhook events are rejected inside Runtime (only non-web ingest-event receives service credentials)', async () => {
   const groupsAction = require('../actions/groups/index');
   const ingestAction = require('../actions/ingest/index');
   await withEnv({ __OW_NAMESPACE: 'test-ns' }, async () => {
@@ -240,35 +240,100 @@ test('S1: anonymous web requests are rejected inside Runtime (while I/O Events w
     });
     assert.equal(unauthScan.statusCode, 401);
 
-    // Adobe I/O Events webhook challenge and event payload are accepted on the web action
-    const challengeRes = await ingestAction.main({
+    // Unauthenticated web webhook challenge is rejected
+    const webChallengeRes = await ingestAction.main({
       __ow_method: 'get',
       __ow_headers: {},
-      challenge: 'webhook-challenge-abc'
+      challenge: 'webhook-challenge-abc',
+      AEM_HOST: AEM,
+      ENCRYPTION_SECRET: 'a-sufficiently-long-random-secret'
     });
-    assert.equal(challengeRes.statusCode, 200);
-    assert.equal(challengeRes.body.challenge, 'webhook-challenge-abc');
+    assert.equal(webChallengeRes.statusCode, 401);
 
-    const ioEvtCtx = buildActionContext({
+    // Forged public I/O Event webhook POST (create or delete) is rejected with 401
+    // and NEVER receives service credentials
+    for (const forgedPayload of [
+      {
+        event_id: 'forged-1',
+        event: {
+          '@id': 'evt-1',
+          type: 'aem.assets.asset.processing_completed',
+          imsOrgId: 'VICTIM_ORG@AdobeOrg',
+          'activitystreams:object': { 'xdmAsset:path': '/content/dam/test/a.jpg' }
+        }
+      },
+      {
+        event_id: 'forged-del',
+        event: {
+          '@id': 'evt-2',
+          type: 'aem.assets.asset.deleted',
+          'activitystreams:object': { 'xdmAsset:path': '/content/dam/test/a.jpg' }
+        }
+      }
+    ]) {
+      assert.throws(
+        () =>
+          buildActionContext({
+            __ow_method: 'post',
+            __ow_headers: {},
+            AEM_HOST: AEM,
+            AEM_DEV_TOKEN: 'svc-token',
+            ENCRYPTION_SECRET: 'a-sufficiently-long-random-secret',
+            ...forgedPayload
+          }),
+        (err) => err instanceof PublicError && err.statusCode === 401
+      );
+      const forgedRes = await ingestAction.main({
+        __ow_method: 'post',
+        __ow_headers: {},
+        AEM_HOST: AEM,
+        AEM_DEV_TOKEN: 'svc-token',
+        ENCRYPTION_SECRET: 'a-sufficiently-long-random-secret',
+        ...forgedPayload
+      });
+      assert.equal(forgedRes.statusCode, 401);
+    }
+
+    // Legacy skillKey header/param no longer bypasses auth
+    const skillBypassRes = await groupsAction.main({
       __ow_method: 'post',
-      __ow_headers: {},
+      __ow_headers: { 'x-facerec-skill-key': '0123456789abcdef0123456789abcdef' },
+      skillKey: '0123456789abcdef0123456789abcdef',
+      operation: 'listGroups',
+      AEM_HOST: AEM,
+      ENCRYPTION_SECRET: 'a-sufficiently-long-random-secret'
+    });
+    assert.equal(skillBypassRes.statusCode, 401);
+
+    // Non-web Runtime Action (`ingest-event`, web: 'no') DOES accept I/O Events and
+    // binds service credentials strictly to the configured AEM_HOST
+    const nonWebEventCtx = buildActionContext({
       AEM_HOST: AEM,
       aemHost: 'https://evil.example.com',
       AEM_DEV_TOKEN: 'svc-token',
       event: {
         '@id': 'evt-1',
+        imsOrgId: 'REAL_ORG@AdobeOrg',
         'activitystreams:object': { 'xdmAsset:path': '/content/dam/test/a.jpg' }
       }
     });
-    assert.equal(ioEvtCtx.isIoEvent, true);
-    assert.equal(ioEvtCtx.aemHost, AEM, 'I/O Event webhook cannot override configured AEM_HOST');
-    assert.deepEqual(ioEvtCtx.serviceCredentials, { scJson: '', devToken: 'svc-token' });
+    assert.equal(nonWebEventCtx.isWeb, false);
+    assert.equal(nonWebEventCtx.isIoEvent, true);
+    assert.equal(nonWebEventCtx.aemHost, AEM, 'I/O Event cannot override configured AEM_HOST');
+    assert.deepEqual(nonWebEventCtx.serviceCredentials, { scJson: '', devToken: 'svc-token' });
+    assert.equal(nonWebEventCtx.imsOrgId, 'REAL_ORG@AdobeOrg');
   });
 });
 
-test('S1: destructive maintenance operations are disabled unless the deployment enables them', async () => {
+test('S1: destructive maintenance operations (including recropAllAvatars) are disabled unless the deployment enables them', async () => {
   const groupsAction = require('../actions/groups/index');
-  for (const operation of ['seedDemoData', 'clearAllData', 'exportSnapshot', 'importSnapshot']) {
+  for (const operation of [
+    'seedDemoData',
+    'clearAllData',
+    'recropAllAvatars',
+    'exportSnapshot',
+    'importSnapshot'
+  ]) {
     const res = await groupsAction.main({ operation, AEM_HOST: AEM });
     assert.equal(res.statusCode, 403, operation);
   }
@@ -623,24 +688,18 @@ test('Adobe Exchange Public Submission Compliance: ext.config.yaml, app.config.y
   for (const [actionName, actionDef] of Object.entries(actions)) {
     assert.equal(actionDef.runtime, 'nodejs:22', `Action ${actionName} must use nodejs:22`);
     if (String(actionDef.web).toLowerCase() === 'yes' || actionDef.web === true) {
-      if (actionName === 'ingest') {
-        // ingest must allow Adobe I/O Events GET ?challenge= verification and webhook POSTs
-        // through the Runtime gateway (which lacks x-gw-ims-org-id) while enforcing user
-        // IMS Bearer auth inside buildActionContext() for all UI requests.
-        assert.equal(
-          actionDef.annotations?.['require-adobe-auth'],
-          false,
-          'ingest web action must set require-adobe-auth: false at gateway so Adobe I/O Events challenge/webhook deliveries reach main()'
-        );
-      } else {
-        assert.equal(
-          actionDef.annotations?.['require-adobe-auth'],
-          true,
-          `Web action ${actionName} must enforce require-adobe-auth: true`
-        );
-      }
+      assert.equal(
+        actionDef.annotations?.['require-adobe-auth'],
+        true,
+        `Web action ${actionName} must enforce require-adobe-auth: true`
+      );
     }
   }
+  assert.equal(
+    String(actions['ingest-event']?.web).toLowerCase(),
+    'no',
+    'ingest-event must be a non-web Runtime action for Adobe I/O Events delivery'
+  );
 
   // Every $VAR referenced in ext.config.yaml package inputs must be present in both .env.example and .env.dist
   const yamlEnvRefs = Object.values(pkgManifest.inputs)
@@ -697,5 +756,294 @@ test('Adobe Exchange Public Submission Compliance: ext.config.yaml, app.config.y
   assert.ok(pkgJson.author, 'package.json must include author');
   assert.ok(pkgJson.license, 'package.json must include license');
   assert.match(pkgJson.version, /^\d+\.\d+\.\d+$/);
+});
+
+// ---------------------------------------------------------------------------
+// Remediation regression tests: Fail-closed Admin, Asset ACLs & Governance
+// ---------------------------------------------------------------------------
+
+test('S18: getAdminStatusAndProfiles fails closed on errors, HTML redirects, missing host, and lookalike groups', async () => {
+  // 1. Missing AEM host fails closed
+  const noHost = await createAemClient({ aemHost: '', token: 't' }).getAdminStatusAndProfiles();
+  assert.equal(noHost.isAdmin, false);
+  assert.equal(noHost.isCurator, false);
+
+  // 2. currentuser.json 500 + processing.2.json 200 STILL fails closed (no canReadProcessingConf escalation)
+  const errClient = createAemClient({
+    aemHost: AEM,
+    token: 'user-tok',
+    retryOptions: { maxAttempts: 1 },
+    fetchImpl: async (url) => {
+      if (url.includes('currentuser.json')) return mockResponse(500, 'Internal Error', 'text/plain');
+      if (url.includes('processing.2.json')) {
+        return mockResponse(200, JSON.stringify({ 'face-rec': { 'jcr:content': { 'jcr:title': 'Face Recognition' } } }));
+      }
+      return mockResponse(404);
+    }
+  });
+  const errRes = await errClient.getAdminStatusAndProfiles();
+  assert.equal(errRes.isAdmin, false);
+  assert.equal(errRes.isCurator, false);
+
+  // 3. HTML login redirect on currentuser.json fails closed
+  const htmlClient = createAemClient({
+    aemHost: AEM,
+    token: 'user-tok',
+    fetchImpl: async () => mockResponse(200, '<!DOCTYPE html><html>Login</html>', 'text/html')
+  });
+  const htmlRes = await htmlClient.getAdminStatusAndProfiles();
+  assert.equal(htmlRes.isAdmin, false);
+  assert.equal(htmlRes.isCurator, false);
+
+  // 4. Network error on currentuser.json fails closed
+  const netClient = createAemClient({
+    aemHost: AEM,
+    token: 'user-tok',
+    retryOptions: { maxAttempts: 1 },
+    fetchImpl: async () => {
+      throw new Error('ECONNRESET');
+    }
+  });
+  const netRes = await netClient.getAdminStatusAndProfiles();
+  assert.equal(netRes.isAdmin, false);
+  assert.equal(netRes.isCurator, false);
+
+  // 5. Substring lookalike group (`non-administrators`) does NOT grant admin
+  const lookalikeClient = createAemClient({
+    aemHost: AEM,
+    token: 'user-tok',
+    fetchImpl: async () =>
+      mockResponse(200, JSON.stringify({ authorizableId: 'alice', memberOf: ['non-administrators', 'dam-users'] }))
+  });
+  const lookalikeRes = await lookalikeClient.getAdminStatusAndProfiles({ includeProfiles: false });
+  assert.equal(lookalikeRes.isAdmin, false);
+  assert.equal(lookalikeRes.isCurator, false);
+
+  // 6. Exact `dam-administrators` and AEMaaCS Product Profile `AEM Administrators-<hash>` grant admin
+  const adminClient = createAemClient({
+    aemHost: AEM,
+    token: 'admin-tok',
+    fetchImpl: async () =>
+      mockResponse(200, JSON.stringify({ authorizableId: 'bob', memberOf: ['dam-administrators'] }))
+  });
+  const adminRes = await adminClient.getAdminStatusAndProfiles({ includeProfiles: false });
+  assert.equal(adminRes.isAdmin, true);
+  assert.equal(adminRes.isCurator, true);
+
+  const aemaacsAdminClient = createAemClient({
+    aemHost: AEM,
+    token: 'admin-tok',
+    fetchImpl: async () =>
+      mockResponse(
+        200,
+        JSON.stringify({
+          authorizableId: 'pnam@adobe.com',
+          memberOf: ['everyone', 'AEM Administrators-ee350b4b826b3d9db1afa88cae52b067']
+        })
+      )
+  });
+  const aemaacsAdminRes = await aemaacsAdminClient.getAdminStatusAndProfiles({ includeProfiles: false });
+  assert.equal(aemaacsAdminRes.isAdmin, true);
+  assert.equal(aemaacsAdminRes.isCurator, true);
+});
+
+test('S19: face-index endpoints enforce caller AEM asset read permissions and never leak restricted faces or avatars', async () => {
+  const dir = makeTmpDir();
+  try {
+    const storage = await createStorage({ localDir: dir, encryptionSecret: 'unit-test-secret-key' });
+    await storage.saveAvatar('face-pub-1', Buffer.from('public-avatar-bytes'));
+    await storage.saveAvatar('face-sec-1', Buffer.from('secret-avatar-bytes'));
+    await storage.saveAvatar('face-sec-2', Buffer.from('secret-only-avatar-bytes'));
+
+    await storage.saveDatabase({
+      groups: {
+        grp_shared: {
+          groupId: 'grp_shared',
+          name: 'Alice',
+          autoLabel: 'Person #1',
+          // Cover face points to the RESTRICTED asset to verify cover swap!
+          coverFaceId: 'face-sec-1',
+          faceIds: ['face-sec-1', 'face-pub-1']
+        },
+        grp_secret_only: {
+          groupId: 'grp_secret_only',
+          name: 'Confidential Exec',
+          autoLabel: 'Person #2',
+          coverFaceId: 'face-sec-2',
+          faceIds: ['face-sec-2']
+        }
+      },
+      faces: {
+        'face-pub-1': {
+          faceId: 'face-pub-1',
+          groupId: 'grp_shared',
+          assetId: 'asset-pub',
+          assetPath: '/content/dam/public/alice.jpg',
+          assetTitle: 'alice.jpg',
+          avatarStoredExternally: true,
+          confidence: 99
+        },
+        'face-sec-1': {
+          faceId: 'face-sec-1',
+          groupId: 'grp_shared',
+          assetId: 'asset-sec',
+          assetPath: '/content/dam/confidential/board.jpg',
+          assetTitle: 'board.jpg',
+          avatarStoredExternally: true,
+          confidence: 99
+        },
+        'face-sec-2': {
+          faceId: 'face-sec-2',
+          groupId: 'grp_secret_only',
+          assetId: 'asset-sec',
+          assetPath: '/content/dam/confidential/board.jpg',
+          assetTitle: 'board.jpg',
+          avatarStoredExternally: true,
+          confidence: 99
+        }
+      },
+      assets: {
+        'asset-pub': {
+          assetId: 'asset-pub',
+          assetPath: '/content/dam/public/alice.jpg',
+          assetTitle: 'alice.jpg',
+          faceIds: ['face-pub-1']
+        },
+        'asset-sec': {
+          assetId: 'asset-sec',
+          assetPath: '/content/dam/confidential/board.jpg',
+          assetTitle: 'board.jpg',
+          faceIds: ['face-sec-1', 'face-sec-2']
+        }
+      },
+      counters: { nextPersonNumber: 3 }
+    });
+
+    const aemClient = createAemClient({
+      aemHost: AEM,
+      token: 'limited-user-token',
+      fetchImpl: async (url) => {
+        if (url.includes('/api/assets/public/alice.jpg.json')) {
+          return mockResponse(200, JSON.stringify({ properties: { name: 'alice.jpg' } }));
+        }
+        // Restricted folder & asset return 403 Forbidden
+        return mockResponse(403, 'Forbidden', 'text/plain');
+      }
+    });
+
+    const svc = await createFaceService({ aemHost: AEM, storage, aemClient });
+
+    // 1. getAssetFaces on restricted asset throws 403 (no faces or avatars leaked)
+    await assert.rejects(
+      () => svc.getAssetFaces({ assetPath: '/content/dam/confidential/board.jpg' }),
+      (err) => err instanceof PublicError && err.statusCode === 403
+    );
+
+    // 2. getAssetFaces on readable asset succeeds
+    const pubFaces = await svc.getAssetFaces({ assetPath: '/content/dam/public/alice.jpg' });
+    assert.equal(pubFaces.faceCount, 1);
+    assert.equal(pubFaces.faces[0].faceId, 'face-pub-1');
+
+    // 3. listGroups hides secret-only group and swaps cover face away from restricted asset
+    const listed = await svc.listGroups();
+    assert.equal(listed.totalGroups, 1);
+    assert.equal(listed.totalFaces, 1);
+    assert.equal(listed.totalAssets, 1);
+    assert.equal(listed.groups[0].groupId, 'grp_shared');
+    assert.equal(listed.groups[0].coverFaceId, 'face-pub-1');
+    assert.equal(listed.groups[0].faceCount, 1);
+
+    // 4. listGroupOptions hides secret-only group
+    const opts = await svc.listGroupOptions();
+    assert.deepEqual(
+      opts.options.map((o) => o.groupId),
+      ['grp_shared']
+    );
+
+    // 5. getGroup on secret-only group returns 404; on shared group returns only readable face
+    await assert.rejects(
+      () => svc.getGroup({ groupId: 'grp_secret_only' }),
+      (err) => err instanceof PublicError && err.statusCode === 404
+    );
+    const sharedGrp = await svc.getGroup({ groupId: 'grp_shared' });
+    assert.deepEqual(
+      sharedGrp.group.faces.map((f) => f.faceId),
+      ['face-pub-1']
+    );
+
+    // 6. findRelatedAssets does NOT leak restricted asset
+    const related = await svc.findRelatedAssets({ assetPath: '/content/dam/public/alice.jpg' });
+    assert.equal(related.totalRelatedAssets, 0);
+    assert.deepEqual(related.relatedAssets, []);
+
+    // 7. getFolderFaces on restricted folder fails with 403 (never falls back to db.assets)
+    await assert.rejects(
+      () => svc.getFolderFaces({ folderPath: '/content/dam/confidential' }),
+      (err) => err instanceof PublicError && err.statusCode === 403
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('S20: AWS Rekognition governance acknowledgment persists and blocks scanning/AWS config until confirmed', async () => {
+  const dir = makeTmpDir();
+  try {
+    const storage = await createStorage({ localDir: dir, encryptionSecret: 'unit-test-secret-key' });
+    const initial = await storage.getSettings();
+    assert.equal(initial.awsGovernanceAcknowledged, false);
+    assert.equal(initial.awsGovernanceAcknowledgedAt, null);
+
+    const saved = await storage.saveSettings({ awsGovernanceAcknowledged: true });
+    assert.equal(saved.awsGovernanceAcknowledged, true);
+    assert.ok(typeof saved.awsGovernanceAcknowledgedAt === 'string' && saved.awsGovernanceAcknowledgedAt.length > 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Runtime actions enforce awsGovernanceAcknowledged before allowing AWS scanning or credential saves
+  const ingestAction = require('../actions/ingest/index');
+  const settingsAction = require('../actions/settings/index');
+  await inIsolatedCwd(async () => {
+    const origFetch = global.fetch;
+    global.fetch = async (url) => {
+      if (String(url).includes('/libs/granite/security/currentuser.json')) {
+        return mockResponse(200, JSON.stringify({ authorizableId: 'admin', memberOf: ['administrators'] }));
+      }
+      return mockResponse(200, '{}');
+    };
+    try {
+      const scanBlocked = await ingestAction.main({
+        operation: 'scanFolder',
+        folderPath: '/content/dam/events',
+        AEM_HOST: AEM
+      });
+      assert.equal(scanBlocked.statusCode, 403);
+      assert.match(scanBlocked.body.error, /Third-Party Processing/i);
+
+      const ingestBlocked = await ingestAction.main({
+        operation: 'ingestAsset',
+        assetPath: '/content/dam/events/a.jpg',
+        AEM_HOST: AEM
+      });
+      assert.equal(ingestBlocked.statusCode, 403);
+
+      const saveBlocked = await settingsAction.main({
+        operation: 'saveSettings',
+        AEM_HOST: AEM,
+        settings: { awsAccessKeyId: 'AKIATEST', awsSecretAccessKey: 'secret123', awsGovernanceAcknowledged: false }
+      });
+      assert.equal(saveBlocked.statusCode, 400);
+
+      const testConnBlocked = await settingsAction.main({
+        operation: 'testConnection',
+        AEM_HOST: AEM,
+        settings: { awsAccessKeyId: 'AKIATEST', awsSecretAccessKey: 'secret123', awsGovernanceAcknowledged: false }
+      });
+      assert.equal(testConnBlocked.statusCode, 400);
+    } finally {
+      global.fetch = origFetch;
+    }
+  });
 });
 

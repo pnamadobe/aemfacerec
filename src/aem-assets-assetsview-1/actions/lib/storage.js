@@ -85,7 +85,11 @@ const DEFAULT_SETTINGS = {
   // Governance: when true, only AEM Administrators or members of curatorGroups can
   // name, rename, merge, split, or delete face groups
   restrictCuratorActionsToAdmins: false,
-  curatorGroups: ['administrators', 'dam-administrators']
+  curatorGroups: ['administrators', 'dam-administrators'],
+  // Data-handling governance: records explicit admin confirmation of customer-owned AWS
+  // account, selected region, and biometric-data retention/deletion responsibilities
+  awsGovernanceAcknowledged: false,
+  awsGovernanceAcknowledgedAt: null
 };
 
 const MIME_TYPE_PATTERN = /^(?:image|video)\/[a-z0-9][a-z0-9.+-]{0,99}$/;
@@ -892,7 +896,9 @@ async function createStorage(options = {}) {
         curatorGroups:
           Array.isArray(merged.curatorGroups) && merged.curatorGroups.length > 0
             ? merged.curatorGroups
-            : DEFAULT_SETTINGS.curatorGroups
+            : DEFAULT_SETTINGS.curatorGroups,
+        awsGovernanceAcknowledged: Boolean(merged.awsGovernanceAcknowledged ?? false),
+        awsGovernanceAcknowledgedAt: merged.awsGovernanceAcknowledgedAt || null
       };
 
       if (includeDecryptedSecret) {
@@ -955,6 +961,12 @@ async function createStorage(options = {}) {
           throw new PublicError('Collection ID may only contain letters, digits, _ . and -.');
         }
         updated.collectionId = collectionId;
+      }
+      if (typeof newSettings.awsGovernanceAcknowledged === 'boolean') {
+        updated.awsGovernanceAcknowledged = newSettings.awsGovernanceAcknowledged;
+        updated.awsGovernanceAcknowledgedAt = newSettings.awsGovernanceAcknowledged
+          ? currentRaw.awsGovernanceAcknowledgedAt || new Date().toISOString()
+          : null;
       }
       if (newSettings.similarityThreshold !== undefined) {
         updated.similarityThreshold = Math.min(
@@ -1112,14 +1124,25 @@ async function createStorage(options = {}) {
     async saveAvatar(faceId, buffer) {
       const relPath = `avatars/${assertSafeFaceId(faceId)}.jpg`;
       const targetPath = await scopedPath(relPath);
-      await backend.writeBuffer(targetPath, buffer);
+      const bin = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+      await backend.writeBuffer(targetPath, bin);
       return relPath;
     },
 
     async getAvatar(faceId) {
       const relPath = `avatars/${assertSafeFaceId(faceId)}.jpg`;
       const targetPath = await scopedPath(relPath);
-      return backend.readBuffer(targetPath);
+      const buf = await backend.readBuffer(targetPath);
+      if (buf && buf.length > 0) {
+        return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+      }
+      if (targetPath !== relPath) {
+        const rootBuf = await backend.readBuffer(relPath);
+        if (rootBuf && rootBuf.length > 0) {
+          return Buffer.isBuffer(rootBuf) ? rootBuf : Buffer.from(rootBuf);
+        }
+      }
+      return null;
     },
 
     async deleteAvatar(faceId) {
@@ -1143,10 +1166,14 @@ async function createStorage(options = {}) {
           try {
             const buf = await this.getAvatar(f.faceId);
             if (buf && buf.length > 0) {
-              f.avatarDataUrl = `data:image/jpeg;base64,${buf.toString('base64')}`;
+              const bin = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+              const isSvg = bin.slice(0, 5).toString('utf8') === '<svg ';
+              const mime = isSvg ? 'image/svg+xml' : 'image/jpeg';
+              f.avatarDataUrl = `data:${mime};base64,${bin.toString('base64')}`;
             }
           } catch (e) {
-            // ignore missing avatar file
+            // eslint-disable-next-line no-console
+            console.warn(`[facerec] hydrateFaceAvatars failed for ${f.faceId}:`, e?.message || e);
           }
         })
       );

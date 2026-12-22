@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { unstable_batchedUpdates } from 'react-dom';
 import { attach } from '@adobe/uix-guest';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../utils/hash-router';
 import {
   View,
   Flex,
@@ -52,25 +52,12 @@ function buildAssetDetailUrl(
   const expOrigin = hostContext.experienceOrigin || 'https://experience.adobe.com';
   const tenantPart = hostContext.imsTenant ? `/@${hostContext.imsTenant}` : '';
 
-  // Extract Runtime namespace from <namespace>.adobeio-static.net so the deep link opens
-  // directly with the `<namespace>_face-recognition-panel` side panel active in Assets View.
-  let panelSegment = '';
-  try {
-    const hostname = window.location?.hostname || '';
-    const nsMatch = hostname.match(/^([a-z0-9-]+)\.adobeio-static\.net$/i);
-    if (nsMatch) {
-      panelSegment = `/${nsMatch[1]}_face-recognition-panel`;
-    }
-  } catch (e) {
-    // ignore
-  }
-
   const timeQuery =
     timestampSec !== null && timestampSec !== undefined && Number.isFinite(Number(timestampSec))
       ? `?t=${Number(Number(timestampSec).toFixed(2))}`
       : '';
 
-  return `${expOrigin}/?repoId=${encodeURIComponent(repoId)}#${tenantPart}/assets/detail${panelSegment}${cleanPath}${timeQuery}`;
+  return `${expOrigin}/?repoId=${encodeURIComponent(repoId)}#${tenantPart}/assets/detail${cleanPath}${timeQuery}`;
 }
 
 function broadcastPendingVideoSeek(assetPath, timestampSec) {
@@ -333,9 +320,11 @@ export default function AdminConsole() {
     videoMaxSampleIntervalSec: 4.0,
     videoMaxFramesPerAsset: 24,
     restrictCuratorActionsToAdmins: false,
-    curatorGroupsText: 'administrators, dam-administrators'
+    curatorGroupsText: 'administrators, dam-administrators',
+    awsGovernanceAcknowledged: false,
+    awsGovernanceAcknowledgedAt: null
   });
-  const [isAdmin, setIsAdmin] = useState(true);
+  const [isAdmin, setIsAdmin] = useState(false);
   const [canManageGroups, setCanManageGroups] = useState(true);
   const [processingProfiles, setProcessingProfiles] = useState([
     {
@@ -685,6 +674,7 @@ export default function AdminConsole() {
         videoMaxSampleIntervalSec: Number(settings.videoMaxSampleIntervalSec),
         videoMaxFramesPerAsset: Number(settings.videoMaxFramesPerAsset),
         restrictCuratorActionsToAdmins: Boolean(settings.restrictCuratorActionsToAdmins),
+        awsGovernanceAcknowledged: Boolean(settings.awsGovernanceAcknowledged),
         curatorGroups: (settings.curatorGroupsText || '')
           .split(',')
           .map((g) => g.trim())
@@ -780,7 +770,7 @@ export default function AdminConsole() {
             <Button
               variant="primary"
               onPress={handleRunFolderScan}
-              isDisabled={scanning}
+              isDisabled={scanning || !settings.awsGovernanceAcknowledged}
             >
               {scanning
                 ? scanProgress
@@ -809,6 +799,24 @@ export default function AdminConsole() {
           </Flex>
         </Flex>
         </div>
+
+        {!settings.awsGovernanceAcknowledged && (
+          <View
+            padding="size-150"
+            borderRadius="medium"
+            backgroundColor="notice"
+            UNSAFE_style={{
+              backgroundColor: '#fffbeb',
+              border: '1px solid #fcd34d'
+            }}
+          >
+            <Text UNSAFE_style={{ color: '#92400e', fontSize: 13 }}>
+              Facial recognition scanning is paused until an AEM Administrator confirms the
+              Third-Party Processing, Biometric Data & Demo-Use Notice in the BYOK AWS
+              Rekognition & Metadata Settings tab.
+            </Text>
+          </View>
+        )}
 
         {banner && (
           <View
@@ -1574,8 +1582,45 @@ export default function AdminConsole() {
                         width="100%"
                       />
 
+                      <View
+                        padding="size-150"
+                        borderWidth="thin"
+                        borderColor="gray-400"
+                        borderRadius="medium"
+                        backgroundColor="gray-100"
+                      >
+                        <Flex direction="column" gap="size-100">
+                          <Text UNSAFE_style={{ fontWeight: 600, fontSize: 13 }}>
+                            Third-Party Processing, Biometric Data & Demo-Use Notice
+                          </Text>
+                          <Text UNSAFE_style={{ color: '#475569', fontSize: 12 }}>
+                            Eligible DAM image renditions (and optional video frames) are sent to your
+                            customer-owned AWS Rekognition account in the AWS region configured above.
+                            AWS Rekognition stores biometric face vectors (not source images) in your
+                            collection, and cropped thumbnails are stored in tenant-isolated App Builder
+                            storage. Use Delete Group to erase an individual person across AWS Rekognition
+                            and App Builder storage, or Clear All Data / AWS Console to purge the collection.
+                            Intended for demonstration and customer-approved environments only; confirm legal,
+                            privacy (GDPR Art. 9, BIPA, CCPA), and AWS account ownership approval before
+                            enabling on production DAM folders.
+                          </Text>
+                          <Checkbox
+                            isSelected={Boolean(settings.awsGovernanceAcknowledged)}
+                            onChange={(val) =>
+                              setSettings((s) => ({ ...s, awsGovernanceAcknowledged: val }))
+                            }
+                          >
+                            I confirm this AWS account and region are customer-approved and that
+                            biometric-data retention and deletion policies have been reviewed.
+                          </Checkbox>
+                        </Flex>
+                      </View>
+
                       <View>
-                        <ActionButton onPress={handleTestAwsConnection}>
+                        <ActionButton
+                          onPress={handleTestAwsConnection}
+                          isDisabled={!settings.awsGovernanceAcknowledged}
+                        >
                           Test AWS Connection & Verify Collection
                         </ActionButton>
                       </View>
@@ -1792,7 +1837,11 @@ export default function AdminConsole() {
                 </Flex>
 
                 <Flex justifyContent="end">
-                  <Button variant="cta" onPress={handleSaveSettings}>
+                  <Button
+                    variant="cta"
+                    onPress={handleSaveSettings}
+                    isDisabled={!settings.awsGovernanceAcknowledged}
+                  >
                     Save Settings & Sync Asset Metadata
                   </Button>
                 </Flex>

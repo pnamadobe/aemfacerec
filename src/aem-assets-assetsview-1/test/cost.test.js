@@ -457,6 +457,7 @@ test('COST: an AEM upload event for a PDF is skipped without calling AEM or AWS'
     await storage.saveSettings({
       awsAccessKeyId: 'AKIA',
       awsSecretAccessKey: 'secret',
+      awsGovernanceAcknowledged: true,
       requireProcessingProfile: false,
       enabledFolders: ['/content/dam']
     });

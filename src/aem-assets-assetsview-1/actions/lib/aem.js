@@ -18,10 +18,12 @@ const {
   isDiscardedOrSystemDamPath,
   isValidMetadataProperty
 } = require('./security');
-const { withRetry, isNetworkError, RETRYABLE_HTTP_STATUSES } = require('./retry');
+const { withRetry, mapWithConcurrency, isNetworkError, RETRYABLE_HTTP_STATUSES } = require('./retry');
 
 const IMAGE_FILE_NAME_RE = /\.(jpe?g|png|webp|gif|tiff?|bmp|avif|heic|heif|psd)$/i;
 const VIDEO_FILE_NAME_RE = /\.(mp4|mov|webm|m4v|avi|mkv|mpeg|mpg)$/i;
+const ADMIN_GROUP_RE =
+  /^(?:administrators|dam-administrators|aem[- ]administrators(?:[- ].*)?)$/i;
 const SAFE_PRESIGNED_HOST_RE =
   /^https:\/\/(?:author-p\d+-e\d+(-cmstg)?\.adobeaemcloud\.com|[a-z0-9.-]+\.blob\.core\.windows\.net|[a-z0-9.-]+\.amazonaws\.com)(?:\/|$)/i;
 // AWS Rekognition accepts at most 5 MB of image bytes, so anything larger is useless and
@@ -556,11 +558,21 @@ function createAemClient({
           }
         }
 
+        const rawW = Number(
+          meta['tiff:ImageWidth'] || meta['exif:PixelXDimension'] || data.properties?.['tiff:ImageWidth']
+        );
+        const rawH = Number(
+          meta['tiff:ImageLength'] || meta['exif:PixelYDimension'] || data.properties?.['tiff:ImageLength']
+        );
+        const imageWidth = Number.isFinite(rawW) && rawW > 0 ? Math.round(rawW) : null;
+        const imageHeight = Number.isFinite(rawH) && rawH > 0 ? Math.round(rawH) : null;
+
         return {
           assetId: uuid,
           assetPath: cleanPath,
           assetTitle: Array.isArray(title) ? title[0] : title,
           mimeType: format ? String(Array.isArray(format) ? format[0] : format).toLowerCase() : null,
+          ...(imageWidth && imageHeight ? { imageWidth, imageHeight } : {}),
           ...(machineKeywords.length > 0 ? { machineKeywords: machineKeywords.slice(0, 15) } : {})
         };
       } catch (err) {
@@ -974,9 +986,11 @@ function createAemClient({
 
     /**
      * Checks whether the caller is an AEM Administrator or member of the configured
-     * `curatorGroups` (via `/libs/granite/security/currentuser.json` or read access to
-     * `/conf/global/settings/dam/processing.2.json`) and optionally lists the DAM Processing
-     * Profiles configured on the AEM instance for the Settings dropdown.
+     * `curatorGroups` via `/libs/granite/security/currentuser.json`, and optionally lists
+     * the DAM Processing Profiles configured on the AEM instance for the Settings dropdown.
+     *
+     * Strictly fail-closed: if `baseUrl` is missing, `currentuser.json` fails, returns HTML,
+     * or cannot be parsed, `isAdmin` and `isCurator` both evaluate to `false`.
      */
     async getAdminStatusAndProfiles({
       includeProfiles = true,
@@ -984,15 +998,10 @@ function createAemClient({
     } = {}) {
       if (!baseUrl || !fetchImpl) {
         return {
-          isAdmin: true,
-          isCurator: true,
-          userGroups: ['administrators'],
-          processingProfiles: [
-            {
-              name: 'Face Recognition',
-              path: '/conf/global/settings/dam/processing/face-recognition'
-            }
-          ]
+          isAdmin: false,
+          isCurator: false,
+          userGroups: [],
+          processingProfiles: []
         };
       }
 
@@ -1009,7 +1018,6 @@ function createAemClient({
 
       const [userRes, profilesRes] = await Promise.allSettled(requests);
 
-      let explicitlyNonAdmin = false;
       let isAdminByGroup = false;
       let isCuratorByGroup = false;
       let userGroups = [];
@@ -1022,9 +1030,7 @@ function createAemClient({
 
       if (userRes.status === 'fulfilled') {
         const res = userRes.value;
-        if (res.status === 401 || res.status === 403) {
-          explicitlyNonAdmin = true;
-        } else if (res.ok) {
+        if (res.ok) {
           try {
             const text =
               typeof res.text === 'function'
@@ -1032,48 +1038,43 @@ function createAemClient({
                 : JSON.stringify(await res.json());
             if (!isHtmlPayload(text)) {
               const data = JSON.parse(text);
-              const authId = String(data.authorizableId || '').toLowerCase();
-              const rawMembers = Array.isArray(data.memberOf) ? data.memberOf : [];
-              const groupNames = rawMembers
-                .map((m) =>
-                  String(typeof m === 'string' ? m : m?.authorizableId || m?.name || '')
-                    .trim()
-                    .toLowerCase()
+              const authId = String(data.authorizableId || '').trim().toLowerCase();
+              const rawMembers = [
+                ...(Array.isArray(data.memberOf) ? data.memberOf : []),
+                ...(Array.isArray(data.declaredMemberOf) ? data.declaredMemberOf : [])
+              ];
+              const groupNames = Array.from(
+                new Set(
+                  rawMembers
+                    .map((m) =>
+                      String(typeof m === 'string' ? m : m?.authorizableId || m?.name || '')
+                        .trim()
+                        .toLowerCase()
+                    )
+                    .filter(Boolean)
                 )
-                .filter(Boolean);
+              );
               userGroups = groupNames;
               if (authId || groupNames.length > 0) {
                 isAdminByGroup =
-                  authId === 'admin' ||
-                  groupNames.some(
-                    (g) =>
-                      g === 'administrators' ||
-                      g === 'dam-administrators' ||
-                      g.includes('administrators')
-                  );
+                  authId === 'admin' || groupNames.some((g) => ADMIN_GROUP_RE.test(g));
                 isCuratorByGroup =
                   isAdminByGroup ||
-                  (authId && allowedCurators.has(authId)) ||
+                  (Boolean(authId) && allowedCurators.has(authId)) ||
                   groupNames.some((g) => allowedCurators.has(g));
-                if (!isAdminByGroup) {
-                  explicitlyNonAdmin = true;
-                }
               }
             }
           } catch (e) {
-            // ignore parse error
+            // Fail closed on parse error
           }
         }
       }
 
       const processingProfiles = [];
-      let canReadProcessingConf = false;
 
       if (profilesRes && profilesRes.status === 'fulfilled') {
         const res = profilesRes.value;
-        if (res.status === 401 || res.status === 403) {
-          explicitlyNonAdmin = true;
-        } else if (res.ok) {
+        if (res.ok) {
           try {
             const text =
               typeof res.text === 'function'
@@ -1086,7 +1087,6 @@ function createAemClient({
                   continue;
                 }
                 if (val && typeof val === 'object') {
-                  canReadProcessingConf = true;
                   const jcr = val['jcr:content'] || val;
                   const title =
                     jcr['jcr:title'] ||
@@ -1106,14 +1106,13 @@ function createAemClient({
               }
             }
           } catch (e) {
-            // ignore parse error
+            // ignore parse error for dropdown population
           }
         }
       }
 
-      const isAdmin =
-        isAdminByGroup || (canReadProcessingConf && !explicitlyNonAdmin) || !explicitlyNonAdmin;
-      const isCurator = isAdmin || isCuratorByGroup;
+      const isAdmin = isAdminByGroup;
+      const isCurator = isAdminByGroup || isCuratorByGroup;
 
       return {
         isAdmin,
@@ -1121,6 +1120,74 @@ function createAemClient({
         userGroups,
         processingProfiles
       };
+    },
+
+    /**
+     * Verifies whether the authenticated caller can read `assetPath` in AEM DAM.
+     * Strictly fail-closed: returns `false` on 401/403/404, HTML login pages, missing config,
+     * or any network/unexpected error.
+     */
+    async canReadAsset(assetPath) {
+      if (!assetPath || !baseUrl || !fetchImpl) return false;
+      let cleanPath;
+      try {
+        cleanPath = assertDamPath(assetPath, 'asset path');
+      } catch (e) {
+        return false;
+      }
+      if (isDiscardedOrSystemDamPath(cleanPath)) return false;
+      const relPath = toApiAssetsRelativePath(cleanPath);
+      if (!relPath) return false;
+      try {
+        // Use lightweight HEAD when supported, falling back to GET on 405 Method Not Allowed
+        let res = await fetchAemWithFallback(`${baseUrl}/api/assets/${relPath}.json`, {
+          method: 'HEAD'
+        });
+        if (res.status === 405 || res.status === 501) {
+          res = await fetchAemWithFallback(`${baseUrl}/api/assets/${relPath}.json`);
+        }
+        if (!res.ok) return false;
+        const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+        if (ct.includes('text/html')) return false;
+        if (typeof res.text === 'function') {
+          const text = await res.text();
+          if (text && isHtmlPayload(text)) return false;
+        }
+        return true;
+      } catch (e) {
+        return false;
+      }
+    },
+
+    /**
+     * Filters a list of DAM asset paths down to the Set of normalized paths the caller is
+     * authorized to read in AEM. Uses bounded concurrency and per-call memoization.
+     */
+    async filterReadableAssetPaths(assetPaths = [], { concurrency = 8 } = {}) {
+      const readable = new Set();
+      if (!baseUrl || !fetchImpl) return readable;
+      const uniquePaths = [];
+      const seen = new Set();
+      for (const raw of assetPaths || []) {
+        if (!raw) continue;
+        let norm;
+        try {
+          norm = assertDamPath(raw, 'asset path');
+        } catch (e) {
+          continue;
+        }
+        if (isDiscardedOrSystemDamPath(norm) || seen.has(norm)) continue;
+        seen.add(norm);
+        uniquePaths.push(norm);
+      }
+      if (uniquePaths.length === 0) return readable;
+
+      await mapWithConcurrency(uniquePaths, concurrency, async (normPath) => {
+        if (await this.canReadAsset(normPath)) {
+          readable.add(normPath);
+        }
+      });
+      return readable;
     },
 
     /**

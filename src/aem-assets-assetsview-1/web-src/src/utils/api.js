@@ -129,7 +129,8 @@ function getInitialLocalDb() {
         coverFaceId: 'face-sarah-1',
         faceIds: ['face-sarah-1', 'face-sarah-2'],
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
+        namedAt: now
       },
       grp_marcus02: {
         groupId: 'grp_marcus02',
@@ -138,7 +139,8 @@ function getInitialLocalDb() {
         coverFaceId: 'face-marcus-1',
         faceIds: ['face-marcus-1', 'face-marcus-2'],
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
+        namedAt: now
       },
       grp_unnamed03: {
         groupId: 'grp_unnamed03',
@@ -294,6 +296,30 @@ function saveLocalDb(db) {
   }
 }
 
+function parseTimestampMsLocal(value) {
+  if (!value) return 0;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function compareGroupSummariesLocal(a, b) {
+  if (a.isNamed !== b.isNamed) return a.isNamed ? -1 : 1;
+  if (a.isNamed) {
+    const aNamedMs = parseTimestampMsLocal(a.namedAt || a.updatedAt || a.createdAt);
+    const bNamedMs = parseTimestampMsLocal(b.namedAt || b.updatedAt || b.createdAt);
+    if (bNamedMs !== aNamedMs) return bNamedMs - aNamedMs;
+  } else if (b.assetCount !== a.assetCount) {
+    return b.assetCount - a.assetCount;
+  }
+  const byName = a.displayName.localeCompare(b.displayName, undefined, {
+    numeric: true,
+    sensitivity: 'base'
+  });
+  if (byName !== 0) return byName;
+  const byExactName = a.displayName.localeCompare(b.displayName);
+  return byExactName !== 0 ? byExactName : a.groupId.localeCompare(b.groupId);
+}
+
 function enrichGroupLocal(group, db) {
   const memberFaces = (group.faceIds || []).map((id) => db.faces[id]).filter(Boolean);
   const uniqueAssets = new Set(memberFaces.map((f) => f.assetId));
@@ -394,13 +420,7 @@ async function invokeLocalPreviewFallback(actionName, payload) {
     if (op === 'listGroups' || op === 'listGroupOptions') {
       const all = Object.values(db.groups)
         .map((g) => enrichGroupLocal(g, db))
-        .sort((a, b) =>
-          a.isNamed !== b.isNamed
-            ? a.isNamed
-              ? -1
-              : 1
-            : b.faceCount - a.faceCount || a.displayName.localeCompare(b.displayName)
-        );
+        .sort(compareGroupSummariesLocal);
       const q = String(payload.query || '').trim().toLowerCase();
       const filter = op === 'listGroups' ? payload.filter || 'all' : 'all';
       const matched = all.filter((g) => {
@@ -490,7 +510,11 @@ async function invokeLocalPreviewFallback(actionName, payload) {
     if (op === 'renameGroup') {
       const grp = db.groups[payload.groupId];
       if (grp) {
-        grp.name = payload.name && payload.name.trim() ? payload.name.trim() : null;
+        const now = new Date().toISOString();
+        const cleanName = payload.name && payload.name.trim() ? payload.name.trim() : null;
+        grp.name = cleanName;
+        grp.namedAt = cleanName ? now : null;
+        grp.updatedAt = now;
       }
       saveLocalDb(db);
       return {
@@ -515,12 +539,17 @@ async function invokeLocalPreviewFallback(actionName, payload) {
       }
       const newGroupId = `grp_${Math.random().toString(16).slice(2, 8)}`;
       const num = db.counters.nextPersonNumber++;
+      const now = new Date().toISOString();
+      const cleanNewName = payload.newGroupName?.trim() || null;
       db.groups[newGroupId] = {
         groupId: newGroupId,
-        name: payload.newGroupName?.trim() || null,
+        name: cleanNewName,
         autoLabel: `Person #${num}`,
         coverFaceId: faceIds[0],
-        faceIds
+        faceIds,
+        createdAt: now,
+        updatedAt: now,
+        namedAt: cleanNewName ? now : null
       };
       for (const fId of faceIds) {
         if (db.faces[fId]) db.faces[fId].groupId = newGroupId;
@@ -594,7 +623,10 @@ async function invokeLocalPreviewFallback(actionName, payload) {
       for (const srcId of sourceGroupIds) {
         if (srcId === targetGroupId || !db.groups[srcId]) continue;
         const srcGrp = db.groups[srcId];
-        if (!targetGrp.name && srcGrp.name) targetGrp.name = srcGrp.name;
+        if (!targetGrp.name && srcGrp.name) {
+          targetGrp.name = srcGrp.name;
+          targetGrp.namedAt = srcGrp.namedAt || new Date().toISOString();
+        }
         for (const fId of srcGrp.faceIds) {
           if (db.faces[fId]) db.faces[fId].groupId = targetGroupId;
           if (!targetGrp.faceIds.includes(fId)) targetGrp.faceIds.push(fId);

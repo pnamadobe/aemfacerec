@@ -194,8 +194,8 @@ test('paging visits every group exactly once, in a stable order, named people fi
   assert.equal(new Set(seen.map((g) => g.groupId)).size, 3100);
   assert.ok(seen.slice(0, 40).every((g) => g.isNamed));
   assert.ok(seen.slice(40).every((g) => !g.isNamed));
-  // Biggest unnamed groups come first
-  assert.ok(seen[40].faceCount >= seen[41].faceCount);
+  // Unnamed groups are ordered by highest assetCount first, then alphabetically
+  assert.ok(seen[40].assetCount >= seen[41].assetCount);
 
   const again = await shared.svc.listGroups({ offset: 500, limit: 100 });
   assert.deepEqual(again.groups.map((g) => g.groupId), seen.slice(500, 600).map((g) => g.groupId));
@@ -351,5 +351,162 @@ test('groups action exposes paged listGroups, listGroupOptions and getGroup', as
   } finally {
     process.chdir(prev);
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('listGroups orders named faces most-recently-named first, then unnamed by highest assetCount and alpha within each', async () => {
+  const avatar = fakeAvatar();
+  const db = {
+    faces: {
+      f1: { faceId: 'f1', groupId: 'g_old_named', assetId: 'a1', assetPath: '/content/dam/a1.jpg', avatarDataUrl: avatar },
+      f2: { faceId: 'f2', groupId: 'g_old_named', assetId: 'a2', assetPath: '/content/dam/a2.jpg', avatarDataUrl: avatar },
+      f3: { faceId: 'f3', groupId: 'g_new_named', assetId: 'a3', assetPath: '/content/dam/a3.jpg', avatarDataUrl: avatar },
+      f4: { faceId: 'f4', groupId: 'g_legacy_named', assetId: 'a4', assetPath: '/content/dam/a4.jpg', avatarDataUrl: avatar },
+      f5: { faceId: 'f5', groupId: 'g_p123', assetId: 'a5', assetPath: '/content/dam/a5.jpg', avatarDataUrl: avatar },
+      f6: { faceId: 'f6', groupId: 'g_p123', assetId: 'a6', assetPath: '/content/dam/a6.jpg', avatarDataUrl: avatar },
+      f7: { faceId: 'f7', groupId: 'g_p123', assetId: 'a7', assetPath: '/content/dam/a7.jpg', avatarDataUrl: avatar },
+      f8: { faceId: 'f8', groupId: 'g_p2', assetId: 'a8', assetPath: '/content/dam/a8.jpg', avatarDataUrl: avatar },
+      f9: { faceId: 'f9', groupId: 'g_p10', assetId: 'a9', assetPath: '/content/dam/a9.jpg', avatarDataUrl: avatar },
+      f10: { faceId: 'f10', groupId: 'g_p20', assetId: 'a10', assetPath: '/content/dam/a10.jpg', avatarDataUrl: avatar },
+      f11: { faceId: 'f11', groupId: 'g_p20', assetId: 'a11', assetPath: '/content/dam/a11.jpg', avatarDataUrl: avatar },
+      f12: { faceId: 'f12', groupId: 'g_p5', assetId: 'a12', assetPath: '/content/dam/a12.jpg', avatarDataUrl: avatar },
+      f13: { faceId: 'f13', groupId: 'g_p5', assetId: 'a13', assetPath: '/content/dam/a13.jpg', avatarDataUrl: avatar }
+    },
+    groups: {
+      g_old_named: {
+        groupId: 'g_old_named',
+        name: 'Alice Early',
+        autoLabel: 'Person #1',
+        coverFaceId: 'f1',
+        faceIds: ['f1', 'f2'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        // Newer updatedAt (e.g. from face ingest) must not override earlier namedAt
+        updatedAt: '2026-01-10T00:00:00.000Z',
+        namedAt: '2026-01-02T00:00:00.000Z'
+      },
+      g_new_named: {
+        groupId: 'g_new_named',
+        name: 'Zara Recent',
+        autoLabel: 'Person #3',
+        coverFaceId: 'f3',
+        faceIds: ['f3'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-05T00:00:00.000Z',
+        namedAt: '2026-01-05T00:00:00.000Z'
+      },
+      g_legacy_named: {
+        groupId: 'g_legacy_named',
+        name: 'Mid Legacy',
+        autoLabel: 'Person #4',
+        coverFaceId: 'f4',
+        faceIds: ['f4'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        // Legacy group without namedAt falls back to updatedAt
+        updatedAt: '2026-01-03T00:00:00.000Z'
+      },
+      g_p123: {
+        groupId: 'g_p123',
+        name: null,
+        autoLabel: 'Person #123',
+        coverFaceId: 'f5',
+        faceIds: ['f5', 'f6', 'f7'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z'
+      },
+      g_p2: {
+        groupId: 'g_p2',
+        name: null,
+        autoLabel: 'Person #2',
+        coverFaceId: 'f8',
+        faceIds: ['f8'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z'
+      },
+      g_p10: {
+        groupId: 'g_p10',
+        name: null,
+        autoLabel: 'Person #10',
+        coverFaceId: 'f9',
+        faceIds: ['f9'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z'
+      },
+      g_p20: {
+        groupId: 'g_p20',
+        name: null,
+        autoLabel: 'Person #20',
+        coverFaceId: 'f10',
+        faceIds: ['f10', 'f11'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z'
+      },
+      g_p5: {
+        groupId: 'g_p5',
+        name: null,
+        autoLabel: 'Person #5',
+        coverFaceId: 'f12',
+        faceIds: ['f12', 'f13'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z'
+      }
+    },
+    assets: {},
+    counters: { nextPersonNumber: 124 }
+  };
+
+  const h = await createHarness(db);
+  try {
+    const initial = await h.svc.listGroups();
+    assert.deepEqual(
+      initial.groups.map((g) => g.displayName),
+      [
+        'Zara Recent',
+        'Mid Legacy',
+        'Alice Early',
+        'Person #123', // 3 assets
+        'Person #5',   // 2 assets (alpha before #20)
+        'Person #20',  // 2 assets
+        'Person #2',   // 1 asset (alpha before #10)
+        'Person #10'   // 1 asset
+      ]
+    );
+
+    // Naming Person #123 moves it to the very top of the named section
+    const renamed = await h.svc.renameGroup({ groupId: 'g_p123', name: 'Carlos Just Named' });
+    assert.ok(renamed.group.namedAt, 'renameGroup sets namedAt');
+    const afterName = await h.svc.listGroups();
+    assert.deepEqual(
+      afterName.groups.map((g) => g.displayName),
+      [
+        'Carlos Just Named',
+        'Zara Recent',
+        'Mid Legacy',
+        'Alice Early',
+        'Person #5',
+        'Person #20',
+        'Person #2',
+        'Person #10'
+      ]
+    );
+
+    // Clearing the name moves it back into the unnamed section by assetCount desc, then alpha
+    const cleared = await h.svc.renameGroup({ groupId: 'g_p123', name: '' });
+    assert.equal(cleared.group.namedAt, null);
+    const afterClear = await h.svc.listGroups();
+    assert.deepEqual(
+      afterClear.groups.map((g) => g.displayName),
+      [
+        'Zara Recent',
+        'Mid Legacy',
+        'Alice Early',
+        'Person #123',
+        'Person #5',
+        'Person #20',
+        'Person #2',
+        'Person #10'
+      ]
+    );
+  } finally {
+    h.cleanup();
   }
 });

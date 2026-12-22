@@ -7,6 +7,11 @@ An **Adobe Developer App Builder** extension for **Adobe Experience Manager as a
 > - **Verified Per-Tenant Isolation (`S11`)**: Every request resolves the caller's IMS Organization ID from the verified JWT token and cross-checks `x-gw-ims-org-id`. All database records (`tenants/<tenantId>/db/*.json`), cropped face avatars (`tenants/<tenantId>/avatars/*.jpg`), distributed lease locks, and default Rekognition Collection IDs are strictly partitioned per tenant organization.
 > - **Per-Tenant HKDF-SHA256 AES-256-GCM Encryption & Cross-Account IAM Roles (`S4`, `S8`)**: Customers can connect their AWS account using a **Cross-Account IAM Role (`sts:AssumeRole` with `ExternalId`)** for short-lived STS credentials or **IAM Access Keys** encrypted at rest with a per-tenant key derived via `HKDF-SHA256`.
 
+> ⚠️ **Third-Party Data Processing, Biometric Governance & Demo-Use Notice**
+> - **Customer-Owned AWS Rekognition:** This extension sends eligible AEM DAM image renditions (and optional video frames) to a **customer-owned AWS Rekognition account** in the **AWS region configured by an AEM Administrator** (no Adobe-hosted AWS account is used). AWS Rekognition stores biometric face vectors (not source images) in the customer's collection, while cropped face thumbnails are stored in tenant-isolated App Builder storage.
+> - **Biometric Retention & Deletion:** Administrators and authorized curators can erase an individual person's Rekognition User, face vectors, cropped avatars, and AEM metadata at any time via **Delete Group** (`S10`), or purge the entire index and collection via **Clear All Data** / the AWS Console.
+> - **Intended Use:** Provided for demonstration and customer-approved environments. Before enabling on production DAM folders, confirm customer AWS account ownership, approved AWS region, and legal/privacy compliance (e.g., GDPR Art. 9, BIPA, CCPA).
+
 > 📖 **Looking for step-by-step installation, AWS IAM Role / Key setup, AEM Processing Profile setup, and Adobe I/O Events wiring?** See **[SETUP.md](./SETUP.md)** and **[SECURITY_AUDIT.md](./SECURITY_AUDIT.md)**.
 
 ## Demo Video

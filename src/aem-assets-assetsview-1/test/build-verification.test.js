@@ -75,13 +75,19 @@ test('Build Verification 1: compiled Runtime action bundles in dist/ load and ex
     const ingestBundle = require(path.join(ACTIONS_DIST_DIR, 'ingest-temp', 'index.js'));
     const groupsBundle = require(path.join(ACTIONS_DIST_DIR, 'groups-temp', 'index.js'));
 
-    // Webhook challenge on bundled ingest action
+    // Non-web Runtime Action (`ingest-event`) challenge works; web GET ?challenge= is rejected
     const challengeRes = await ingestBundle.main({
-      __ow_method: 'get',
       challenge: 'exchange_build_check_123'
     });
     assert.equal(challengeRes.statusCode, 200);
     assert.equal(challengeRes.body.challenge, 'exchange_build_check_123');
+
+    const webChallengeRes = await ingestBundle.main({
+      __ow_method: 'get',
+      __ow_headers: {},
+      challenge: 'exchange_build_check_123'
+    });
+    assert.equal(webChallengeRes.statusCode, 400);
 
     // listGroups on bundled groups action
     const listRes = await groupsBundle.main({

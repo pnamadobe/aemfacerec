@@ -14,3 +14,4 @@ src/*/web-src/src/config.json
 .local-storage/
 
 src/aem-assets-assetsview-1/web-src/src/vendor/
+test-content/

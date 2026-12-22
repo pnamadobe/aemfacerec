@@ -1,6 +1,6 @@
 import React from 'react';
 import ErrorBoundary from 'react-error-boundary';
-import { HashRouter as Router, Routes, Route } from 'react-router-dom';
+import { HashRouter as Router, Routes, Route } from '../utils/hash-router';
 import { Provider, defaultTheme } from '@adobe/react-spectrum';
 import ExtensionRegistration from './ExtensionRegistration';
 import AssetDetailsSidePanel from './AssetDetailsSidePanel';

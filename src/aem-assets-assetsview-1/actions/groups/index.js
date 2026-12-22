@@ -10,6 +10,7 @@ const { createLicenseSuggestionService } = require('../lib/license-suggestions')
 const MAINTENANCE_OPERATIONS = new Set([
   'seedDemoData',
   'clearAllData',
+  'recropAllAvatars',
   'exportSnapshot',
   'importSnapshot'
 ]);
@@ -25,15 +26,16 @@ const CURATOR_MUTATION_OPERATIONS = new Set([
   'resyncAllAssets'
 ]);
 
-async function resolveCallerPermissions(aemClient, settings, ctx = {}) {
-  if (ctx.isSkillAuth || !settings.restrictCuratorActionsToAdmins) {
-    return { canManageGroups: true };
-  }
-  const { isCurator } = await aemClient.getAdminStatusAndProfiles({
+async function resolveCallerPermissions(aemClient, settings) {
+  const { isAdmin, isCurator } = await aemClient.getAdminStatusAndProfiles({
     includeProfiles: false,
     curatorGroups: settings.curatorGroups
   });
-  return { canManageGroups: Boolean(isCurator) };
+  return {
+    isAdmin: Boolean(isAdmin),
+    isCurator: Boolean(isCurator),
+    canManageGroups: settings.restrictCuratorActionsToAdmins ? Boolean(isCurator) : true
+  };
 }
 
 async function main(params = {}) {
@@ -70,7 +72,7 @@ async function main(params = {}) {
 
     if (CURATOR_MUTATION_OPERATIONS.has(operation)) {
       const settings = await storage.getSettings({ includeDecryptedSecret: false });
-      const { canManageGroups } = await resolveCallerPermissions(aemClient, settings, ctx);
+      const { canManageGroups } = await resolveCallerPermissions(aemClient, settings);
       if (!canManageGroups) {
         throw new PublicError(
           `Only AEM Administrators or members of the configured Curator Groups (${(
@@ -83,7 +85,7 @@ async function main(params = {}) {
 
     if (LICENSE_OPERATIONS.has(operation)) {
       // The pre-GA license API only accepts a signed-in user's token, never service credentials
-      if (!ctx.token || ctx.isSkillAuth) {
+      if (!ctx.token) {
         throw new PublicError('License suggestions require a signed-in Assets View user.', 403);
       }
       const licenseService = createLicenseSuggestionService({
@@ -134,10 +136,13 @@ async function main(params = {}) {
         const boundHost = normalizeHost(ctx.aemHost);
         const targetHost = normalizeHost(params.targetAemHost || params.aemHost || '');
         const hostMatches = !targetHost || !boundHost || targetHost === boundHost;
-        const [settings, listSummary] = await Promise.all([
-          storage.getSettings({ includeDecryptedSecret: false }),
-          faceService.listGroups({ limit: 1 })
-        ]);
+        const settings = await storage.getSettings({ includeDecryptedSecret: false });
+        const { isAdmin } = await resolveCallerPermissions(aemClient, settings);
+        const listSummary = await faceService.listGroups({
+          limit: 1,
+          settingsPromise: Promise.resolve(settings),
+          skipPermissionCheck: isAdmin
+        });
         return {
           statusCode: 200,
           headers: corsHeaders,
@@ -173,17 +178,16 @@ async function main(params = {}) {
       }
 
       case 'listGroups': {
-        const settingsPromise = storage.getSettings({ includeDecryptedSecret: false });
-        const [result, { canManageGroups }] = await Promise.all([
-          faceService.listGroups({
-            offset: params.offset,
-            limit: params.limit,
-            filter: params.filter,
-            query: params.query,
-            settingsPromise
-          }),
-          settingsPromise.then((settings) => resolveCallerPermissions(aemClient, settings, ctx))
-        ]);
+        const settings = await storage.getSettings({ includeDecryptedSecret: false });
+        const { isAdmin, canManageGroups } = await resolveCallerPermissions(aemClient, settings);
+        const result = await faceService.listGroups({
+          offset: params.offset,
+          limit: params.limit,
+          filter: params.filter,
+          query: params.query,
+          settingsPromise: Promise.resolve(settings),
+          skipPermissionCheck: isAdmin
+        });
         return {
           statusCode: 200,
           headers: corsHeaders,
@@ -192,7 +196,13 @@ async function main(params = {}) {
       }
 
       case 'listGroupOptions': {
-        const result = await faceService.listGroupOptions({ query: params.query, limit: params.limit });
+        const settings = await storage.getSettings({ includeDecryptedSecret: false });
+        const { isAdmin } = await resolveCallerPermissions(aemClient, settings);
+        const result = await faceService.listGroupOptions({
+          query: params.query,
+          limit: params.limit,
+          skipPermissionCheck: isAdmin
+        });
         return { statusCode: 200, headers: corsHeaders, body: result };
       }
 
@@ -200,32 +210,34 @@ async function main(params = {}) {
         if (!params.groupId) {
           throw new PublicError('groupId is required.');
         }
+        const settings = await storage.getSettings({ includeDecryptedSecret: false });
+        const { isAdmin } = await resolveCallerPermissions(aemClient, settings);
         const result = await faceService.getGroup({
           groupId: params.groupId,
           faceOffset: params.faceOffset,
-          faceLimit: params.faceLimit
+          faceLimit: params.faceLimit,
+          skipPermissionCheck: isAdmin
         });
         return { statusCode: 200, headers: corsHeaders, body: result };
       }
 
       case 'getAssetFaces': {
-        const settingsPromise = storage.getSettings({ includeDecryptedSecret: false });
-        const [result, { canManageGroups }, settings] = await Promise.all([
-          faceService.getAssetFaces({
-            assetId: params.assetId,
-            assetPath: params.assetPath,
-            assetName: params.assetName,
-            settingsPromise
-          }),
-          settingsPromise.then((s) => resolveCallerPermissions(aemClient, s, ctx)),
-          settingsPromise
-        ]);
+        const settings = await storage.getSettings({ includeDecryptedSecret: false });
+        const { isAdmin, canManageGroups } = await resolveCallerPermissions(aemClient, settings);
+        const result = await faceService.getAssetFaces({
+          assetId: params.assetId,
+          assetPath: params.assetPath,
+          assetName: params.assetName,
+          settingsPromise: Promise.resolve(settings),
+          skipPermissionCheck: isAdmin
+        });
         return {
           statusCode: 200,
           headers: corsHeaders,
           body: {
             ...result,
             canManageGroups,
+            awsGovernanceAcknowledged: Boolean(settings.awsGovernanceAcknowledged),
             licenseSuggestionsEnabled: Boolean(settings.enableLicenseSuggestions)
           }
         };
@@ -244,6 +256,8 @@ async function main(params = {}) {
       }
 
       case 'findRelatedAssets': {
+        const settings = await storage.getSettings({ includeDecryptedSecret: false });
+        const { isAdmin } = await resolveCallerPermissions(aemClient, settings);
         const result = await faceService.findRelatedAssets({
           assetId: params.assetId,
           assetPath: params.assetPath,
@@ -251,16 +265,20 @@ async function main(params = {}) {
           groupIds: params.groupIds,
           personNames: params.personNames,
           matchMode: params.matchMode,
-          limit: params.limit
+          limit: params.limit,
+          skipPermissionCheck: isAdmin
         });
         return { statusCode: 200, headers: corsHeaders, body: result };
       }
 
       case 'getFolderFaces': {
+        const settings = await storage.getSettings({ includeDecryptedSecret: false });
+        const { isAdmin } = await resolveCallerPermissions(aemClient, settings);
         const result = await faceService.getFolderFaces({
           folderPath: params.folderPath || '/content/dam',
           includeSubfolders:
-            params.includeSubfolders === true || String(params.includeSubfolders) === 'true'
+            params.includeSubfolders === true || String(params.includeSubfolders) === 'true',
+          skipPermissionCheck: isAdmin
         });
         return { statusCode: 200, headers: corsHeaders, body: result };
       }
